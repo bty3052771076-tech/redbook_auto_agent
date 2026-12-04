@@ -8,6 +8,7 @@ PRESETS = [
     {'id': 'minimax', 'name': 'MiniMax（自定义端点）', 'adapter': 'openai_chat', 'base_url': 'https://api.minimax.cn/v1', 'network': 'public', 'auth_mode': 'bearer'},
     {'id': 'ollama', 'name': 'Ollama / 本机服务', 'adapter': 'openai_chat', 'base_url': 'http://127.0.0.1:11434/v1', 'network': 'local', 'auth_mode': 'none'},
     {'id': 'opencodex', 'name': 'opencodex 本机代理', 'adapter': 'openai_responses', 'base_url': 'http://127.0.0.1:8080/v1', 'network': 'local', 'auth_mode': 'bearer'},
+    {'id': 'ccswitch', 'name': 'CC Switch / ChatGPT 订阅', 'adapter': 'ccswitch_responses', 'base_url': 'http://127.0.0.1:15721/v1', 'network': 'local', 'auth_mode': 'none', 'billing': 'subscription'},
 ]
-ADAPTERS = {'openai_chat', 'openai_responses', 'anthropic_messages'}
+ADAPTERS = {'openai_chat', 'openai_responses', 'anthropic_messages', 'ccswitch_responses'}
 ROLE_PURPOSES = {'agent': 'structured', 'writer': 'text', 'image': 'image', 'vision_review': 'vision'}

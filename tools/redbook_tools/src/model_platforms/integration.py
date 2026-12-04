@@ -171,7 +171,7 @@ def platform_config(role='writer', *, env=None, model_ref=None, purpose=None):
     return None
 
 
-def invoke(config, messages, *, max_tokens=4096):
+def invoke(config, messages, *, max_tokens=4096, timeout=60):
     normalized = []
     for message in messages:
         if isinstance(message, dict):
@@ -181,7 +181,7 @@ def invoke(config, messages, *, max_tokens=4096):
             normalized.append({'role': role, 'content': message.content})
     snapshot = config.platform_snapshot
     store = PlatformStore(config.platform_directory, namespace=snapshot['namespace'], env=config.platform_credentials)
-    result = RuntimeClient(store).call(snapshot, normalized, max_tokens=max_tokens)
+    result = RuntimeClient(store).call(snapshot, normalized, max_tokens=max_tokens, timeout=timeout)
     if result.tool_calls:
         raise PlatformError('UNEXPECTED_TOOL_CALL', '此步骤只接受最终文本，不执行模型建议的工具')
     return SimpleNamespace(content=result.text, usage_metadata=result.usage)

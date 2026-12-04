@@ -70,7 +70,7 @@ from src.news.length_policy import (
 from src.workflow.image_lineage import record_initial_news_image
 from src.workflow.model_queues import ModelWorkQueues, infer_llm_provider
 from src.workflow.performance import PerformancePolicy
-from src.workflow.content_evidence import BEIJING_TZ, ai_digest_items_in_beijing_window
+from src.workflow.content_evidence import BEIJING_TZ, ai_digest_items_in_beijing_window, news_source_beijing_date
 from src.workflow.news_discovery import (
     DailyNewsDiscovery, NEWS_LOOKBACK_MAX, feasible_news_batch,
     news_key, news_domain, news_story_identity_keys, resolve_news_windows, source_domain_cap,
@@ -605,7 +605,8 @@ def _has_english_phrase_leak(text: str | None) -> bool:
         if word.isupper() and 2 <= len(word) <= 8:
             continue
         suspicious.append(word)
-    return len(suspicious) >= 4
+    # Several model/library names in Chinese prose are not untranslated prose.
+    return len(suspicious) >= 4 and sum(map(len, suspicious)) > 2 * _cjk_count(value)
 
 
 def _daily_news_title_has_bad_language(text: str | None) -> bool:
@@ -1378,6 +1379,8 @@ def _daily_news_title_has_incomplete_tail(text: str) -> bool:
     compact = re.sub(r"\s+", "", text or "")
     if re.search(r"[\u4e00-\u9fff].*\d$", compact):
         return True
+    if compact.endswith(("选项", "事项", "奖项", "款项", "子项", "分项")):
+        return False
     return compact.endswith(("获", "补", "项", "按下", "缘何", "路线规", "正式", "启动响"))
 
 
@@ -4065,19 +4068,8 @@ def _normalize_daily_news_topics(topics, prompt_norm: str = "", context: str = "
 
 
 def _format_news_seendate(value: str | None) -> str:
-    text = (value or "").strip()
-    if not text:
-        return "未知"
-    for fmt in ("%Y%m%dT%H%M%SZ", "%Y%m%d%H%M%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
-        except Exception:
-            continue
-    if "T" in text:
-        return text.split("T", 1)[0].strip() or text
-    if len(text) >= 8 and text[:8].isdigit():
-        return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
-    return text
+    parsed = news_source_beijing_date(value)
+    return parsed.isoformat() if parsed is not None else "未知"
 
 
 def _ensure_news_publish_date(body: str, seendate: str | None) -> str:
@@ -4660,7 +4652,7 @@ def _daily_news_prompt(
         f"- 新闻标题：{picked.title}\n"
         f"- 来源名称：{picked.source or '未知'}\n"
         f"- 来源域名：{picked.domain or '未知'}\n"
-        f"- 发布时间：{picked.seendate or '未知'}\n"
+        f"- 发布时间（北京时间）：{_format_news_seendate(picked.seendate)}\n"
         f"- 摘要：{_clip_text(picked.description, limit=300)}\n"
         f"- 原文正文：{_clip_text(picked.content, limit=2200)}\n"
         f"- 链接：{picked.url}\n"
@@ -7449,6 +7441,15 @@ def create_daily_ai_digest_posts(
     except Exception as exc:
         if incremental_runtime:
             raise
+        from src.model_platforms.security import PlatformError
+        cause: BaseException | None = exc
+        seen_causes: set[int] = set()
+        while cause is not None and id(cause) not in seen_causes:
+            seen_causes.add(id(cause))
+            if isinstance(cause, PlatformError):
+                # 平台凭据、计费授权、协议适配与网络超时错误不得被伪装成正常兜底简报。
+                raise cause
+            cause = cause.__cause__ or (None if cause.__suppress_context__ else cause.__context__)
         generation_mode = "fallback"
         llm_error = str(exc)
         if isinstance(exc, AIDigestGenerationError) and exc.partial_brief is not None:
@@ -7728,6 +7729,11 @@ def create_daily_ai_digest_posts(
                 "prompt_hint": (prompt_hint or "").strip(),
                 "generation_mode": generation_mode,
                 "llm_error": llm_error,
+                "fallback_unqualified": (
+                    generation_mode == "fallback"
+                    and str((source_meta.get("content_repair") or {}).get("status") or "").strip().lower()
+                    not in {"repaired", "qualified_subset"}
+                ),
                 "source_meta": source_meta,
                 "brief": brief.model_dump(),
                 "items": [item.model_dump() for item in brief.items],

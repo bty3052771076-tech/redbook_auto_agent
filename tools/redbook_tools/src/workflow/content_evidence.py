@@ -70,6 +70,21 @@ def _published_beijing_date(value: Any) -> tuple[date | None, bool]:
     return parsed.astimezone(BEIJING_TZ).date(), True
 
 
+def news_source_beijing_date(value: object) -> date | None:
+    """Normalize a news provider's timestamp without changing a date-only value."""
+    text = str(value or "").strip()
+    if re.fullmatch(r"\d{8}(?:T\d{6}Z?|\d{6})?", text):
+        try:
+            if len(text) == 8:
+                return datetime.strptime(text, "%Y%m%d").date()
+            fmt = "%Y%m%dT%H%M%S" if "T" in text else "%Y%m%d%H%M%S"
+            stamp = datetime.strptime(text.removesuffix("Z"), fmt).replace(tzinfo=timezone.utc)
+            return stamp.astimezone(BEIJING_TZ).date()
+        except ValueError:
+            return None
+    return _published_beijing_date(text)[0]
+
+
 def _normalize_url(value: Any) -> str:
     text = str(value or "").strip()
     if not text:

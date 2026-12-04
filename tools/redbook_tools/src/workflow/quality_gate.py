@@ -14,7 +14,7 @@ from PIL import Image, ImageStat, UnidentifiedImageError
 from src.ai_digest.models import AIUpdateItem
 from src.ai_digest.rank import ai_update_history_key, ai_update_quality_issues
 from src.storage.models import Post, PostStatus
-from src.workflow.content_evidence import text_integrity_issues
+from src.workflow.content_evidence import news_source_beijing_date, text_integrity_issues
 
 
 _BODY_DATE_RE = re.compile(r"(?:日期|发布时间)\s*[:：]\s*(\d{4}-\d{1,2}-\d{1,2})")
@@ -205,7 +205,7 @@ def _source_url(post: Post) -> str:
 def _source_date(post: Post) -> date | None:
     picked = _picked_metadata(post)
     for key in ("seendate", "published_at", "date", "pubDate"):
-        parsed = _parse_date(picked.get(key))
+        parsed = news_source_beijing_date(picked.get(key))
         if parsed is not None:
             return parsed
     return None

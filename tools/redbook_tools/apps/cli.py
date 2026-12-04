@@ -2110,8 +2110,13 @@ def _daily_wow_source_issues(posts: list[Post]) -> list[str]:
     return issues
 
 
-def _agent_ai_digest_review_issues(post: Post, *, min_official: int) -> list[str]:
-    from src.ai_digest.generate import stored_ai_digest_review_issues
+def _agent_ai_digest_review_issues(
+    post: Post, *, min_official: int, publication_date: str | None = None,
+) -> list[str]:
+    from src.ai_digest.generate import (
+        ai_digest_is_unqualified_fallback,
+        stored_ai_digest_review_issues,
+    )
     from src.ai_digest.models import AIUpdateItem
     from src.workflow.content_evidence import ai_digest_items_in_beijing_window
 
@@ -2121,12 +2126,19 @@ def _agent_ai_digest_review_issues(post: Post, *, min_official: int) -> list[str
     items = digest.get("items")
     if not isinstance(items, list) or not items:
         return ["每日AI讯息没有可核验的最终条目"]
-    issues = stored_ai_digest_review_issues(digest)
+    issues: list[str] = []
+    if ai_digest_is_unqualified_fallback(digest):
+        llm_err = str(digest.get("llm_error") or "未完成模型正式成稿")[:240]
+        issues.append(
+            f"AI_DIGEST_FALLBACK_UNQUALIFIED: 当前简报为失败兜底记录（原因：{llm_err}），"
+            "不得作为合格成稿交付；请使用 revise_draft 重新成稿或 replace_local_draft 替换"
+        )
+    issues.extend(stored_ai_digest_review_issues(digest))
     parsed_items = []
     try:
         parsed_items = [AIUpdateItem.model_validate(item) for item in items]
         now = datetime.now(timezone.utc)
-        day = now.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+        day = publication_date or now.astimezone(timezone(timedelta(hours=8))).date().isoformat()
         current, date_meta = ai_digest_items_in_beijing_window(parsed_items, publication_date=day, now=now)
         if len(current) != len(parsed_items):
             issues.append(

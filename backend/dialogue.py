@@ -69,6 +69,7 @@ class DialogueService:
                    MODEL_PLATFORMS_NAMESPACE='agent',
                    MODEL_PLATFORMS_DIR=str(self.current.root / 'data/model_platforms'),
                    AUTO_VLM_SCORE_REQUIRED='0', ALLOW_PAID_LLM_FALLBACK='0',
+                   REDBOOK_MEMORY_WAIT_TIMEOUT_SECONDS='120',
                    MINIMAX_ALLOW_PAYGO='0', MINIMAX_ALLOW_PAID_CREDITS='0')
         env.update(freeze_run_environment(env, roles=('agent', 'writer')))
         return env
@@ -97,6 +98,20 @@ class DialogueService:
         if state['state'] == 'cancelled' and text in {'继续', '恢复', '接着'}:
             raise ValueError('DIALOGUE_CANCELLED: 已取消的执行不会恢复，请明确新的目标')
         self.store.message(cid, 'user', text, identity=client_id)
+        from .progress import is_status_question
+        if is_status_question(text) or state['state'] in ACTIVE and text in {'继续', '接着', '恢复', '继续完成', '继续当前任务'}:
+            snapshot = self.snapshot(cid)
+            actions = snapshot['actions']
+            local = {p for a in actions if a['status'] == 'succeeded' and a['tool'] in {'generate_news', 'generate_digest'}
+                     for p in a['result'].get('post_ids', [])}
+            saved = {p for a in actions if a['status'] == 'succeeded' and a['tool'] == 'save_draft'
+                     and a['result'].get('platform_receipt_confirmed') for p in a['result'].get('post_ids', [])}
+            reply = f"当前状态：{snapshot['state']}。本会话已生成 {len(local)} 篇，平台草稿已确认 {len(saved)} 篇。"
+            if snapshot['requests']:
+                reply += '正在等待：' + str(snapshot['requests'][0].get('reason', '处理请求'))
+            self.store.message(cid, 'assistant', reply, identity='status:' + client_id)
+            self.store.event(cid, 'status/replied', {'text': text, 'message_id': client_id}, key='input:' + client_id)
+            return self.snapshot(cid)
         self.store.event(cid, 'user/message', {'text': text, 'message_id': client_id}, key='input:' + client_id)
         if state['state'] in ACTIVE:
             if state['state'] != 'stopping':
@@ -106,7 +121,8 @@ class DialogueService:
                 queued = list(state['input'].get('pending_messages', []))
                 queued.append({'id': client_id, 'text': text})
                 self.store.transition(cid, expected_execution_id=state['execution_id'],
-                    input={**state['input'], 'pending_messages': queued}, permissions={})
+                    input={**state['input'], 'pending_messages': queued},
+                    permissions={k: v for k, v in state['permissions'].items() if v.get('denied')})
             self.store.event(cid, 'user/queued', {'text': '补充要求已保存；确认旧轮次停止后送入同一对话。'})
             Thread(target=self._continue_queued, args=(cid,), name='dialogue-handoff', daemon=True).start()
             return self.snapshot(cid)
@@ -150,6 +166,10 @@ class DialogueService:
                     raise ValueError("GOAL_EMPTY: 请写下目标")
                 updated.update(objective=objective, stage=request["stage"], target=request["target"],
                                max_turns=request["max_turns"])
+                if action == 'edit':
+                    # Manual criteria replace automatic criteria, not their permissions.
+                    for key in ('auto', 'delivery', 'authorized', 'reservations'):
+                        updated.pop(key, None)
             if action == "resume" and updated["turns"] >= updated["max_turns"]:
                 raise ValueError("GOAL_LIMIT_REACHED: 调高轮次上限后再恢复")
             if action == "complete":
@@ -179,6 +199,29 @@ class DialogueService:
             time.sleep(.1)
         self.store.event(cid, 'host/error', {'text': '旧执行尚未确认停止，补充消息已保留，未并发开始新操作。'})
 
+    def _refresh_same_model_snapshots(self, frozen):
+        """在用户修复凭据并重试原连接时，仅刷新同一已选 model_ref 的连接与授权快照，不切换模型或供应商。"""
+        if not frozen or not frozen.get('RUN_MODEL_SNAPSHOTS'):
+            return dict(frozen or {})
+        try:
+            from src.model_platforms.store import PlatformStore
+            snapshots = json.loads(frozen['RUN_MODEL_SNAPSHOTS'])
+            if not isinstance(snapshots, dict) or not snapshots:
+                return dict(frozen)
+            directory = Path(frozen.get('MODEL_PLATFORMS_DIR') or self.current.root / 'data/model_platforms')
+            namespace = frozen.get('MODEL_PLATFORMS_NAMESPACE', 'agent')
+            store = PlatformStore(directory, namespace=namespace, env=self.current.environment())
+            refreshed = {}
+            for role, snap in snapshots.items():
+                ref = (snap or {}).get('model_ref')
+                if ref and str(ref).startswith('m_'):
+                    refreshed[role] = store.resolve(role, ref)
+                else:
+                    refreshed[role] = snap
+            return {**frozen, 'RUN_MODEL_SNAPSHOTS': json.dumps(refreshed, ensure_ascii=False)}
+        except Exception:
+            return dict(frozen)
+
     def _start(self, cid, inputs, *, goal_version=None):
         with self.guard(cid):
             state = self.store.session(cid)
@@ -191,14 +234,28 @@ class DialogueService:
                 raise ValueError('GOAL_CHANGED: 目标状态已更新，未启动新轮次')
             execution = uuid4().hex
             permissions = {}
+            text = inputs.get('text') or (inputs.get('messages') or [{}])[-1].get('text', '')
+            if (state['goal'].get('state') in {'active', 'paused', 'blocked'}
+                    or inputs['kind'] == 'goal' or text in {'继续', '接着', '恢复', '继续完成', '继续当前任务'}):
+                permissions = {k: {**v, 'execution_id': execution} for k, v in state['permissions'].items() if v.get('denied')}
             inputs = {**inputs, 'round_started_at': (state['input'].get('round_started_at') or time.time())
                       if inputs['kind'] == 'resume' else time.time()}
+            next_model_env = {}
             if inputs['kind'] == 'resume':
                 permissions = {k: {**v, 'execution_id': execution} for k, v in state['permissions'].items()
                                if v.get('execution_id') == state['execution_id']}
+                ans = inputs.get('answer') or {}
+                if ans.get('refresh_model_env') is True and ans.get('decision') == 'configured':
+                    # 用户显式确认按当前已配置模型重配剩余未完成任务；已完成产物不受影响。
+                    next_model_env = {}
+                    self.store.event(cid, 'model/reconfigured', {'text': '用户已确认使用当前配置的模型连接继续剩余未完成任务。'})
+                elif ans.get('decision') == 'configured':
+                    next_model_env = self._refresh_same_model_snapshots(state['model_env'])
+                else:
+                    next_model_env = state['model_env']
             updated = self.store.transition(cid, expected_execution_id=state['execution_id'], state='starting',
                 execution_id=execution, input=inputs, pid=None, process_identity=None,
-                permissions=permissions, model_env=state['model_env'] if inputs['kind'] == 'resume' else {})
+                permissions=permissions, model_env=next_model_env)
             if updated is None:
                 raise ValueError('DIALOGUE_CONFLICT: 执行状态已更新，请刷新')
             if inputs['kind'] == 'resume':
@@ -275,8 +332,22 @@ class DialogueService:
             if state['execution_id'] == execution and state['state'] != 'stopping':
                 self.store.transition(cid, expected_execution_id=execution, state='waiting_input')
                 self.store.event(cid, 'host/error', {'text': text})
-                self.store.request(cid, execution, 'configuration', {'tool': 'controller', 'reason': text,
-                    'arguments': {}, 'allowed_decisions': ['configured', 'answer']}, key='setup:' + execution)
+                self.store.request(cid, execution, 'configuration', {
+                    'tool': 'controller', 'reason': text, 'arguments': {},
+                    'allowed_decisions': ['configured', 'answer'],
+                    'diagnostics': {
+                        'blocker_type': 'credential_or_model',
+                        'title': '模型连接或运行环境待检查',
+                        'completed_summary': '已完成草稿及平台回执均保留在本地与数据库中。',
+                        'affected_items': ['主控/写稿或生图模型启动检查未通过'],
+                        'continuable_items': [],
+                        'recommended_actions': [
+                            '若修复了原连接凭据或本地服务：点击“凭据已就绪，重试原连接”。',
+                            '若已在“连接与模型”更换了授权模型：点击“按当前模型重配剩余任务”。',
+                        ],
+                        'can_reconfigure_model': True,
+                    },
+                }, key='setup:' + execution)
         finally:
             if process is not None and process.poll() is not None:
                 release_process_services(process.pid, identity)

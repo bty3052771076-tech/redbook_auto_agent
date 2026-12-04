@@ -70,6 +70,7 @@ def test_new_direction_closes_old_pending_tool_without_executing_it(worker):
 
 def test_host_configuration_answer_without_native_interrupt_starts_a_real_model_turn(worker):
     store, cid, executed, _, _, resume = worker
+    store.event(cid, 'user/message', {'text': 'Retain the original preflight request.', 'message_id': 'original-preflight'})
     request = store.request(cid, store.session(cid)['execution_id'], 'configuration', {
         'tool': 'controller', 'reason': 'Fixture pre-launch error.', 'allowed_decisions': ['configured']}, key=uuid4().hex)
     store.transition(cid, state='waiting_input')
@@ -77,6 +78,41 @@ def test_host_configuration_answer_without_native_interrupt_starts_a_real_model_
     assert state['state'] == 'idle' and len(model.requests) == 1
     assert executed == []
     assert 'configured' in model.requests[0][-1].content
+    assert sum(m.id == 'original-preflight' for m in model.requests[0]) == 1
+
+
+@pytest.mark.parametrize('continuation', ['resume', 'continue'])
+def test_preflight_recovery_registers_original_counts_and_scope(worker, continuation):
+    store, cid, executed, _, invoke, resume = worker
+    text = '生成10条每日新闻和1篇每日AI讯息，仅保留本地，不上传'
+    store.event(cid, 'user/message', {'text': text, 'message_id': 'original-daily-request'})
+    responses = [call('ask_user', {'question': 'Fixture evidence required.'}, 'fixture-input')]
+    if continuation == 'resume':
+        request = store.request(cid, store.session(cid)['execution_id'], 'configuration', {
+            'tool': 'controller', 'reason': 'Preflight expired.', 'allowed_decisions': ['configured']}, key=uuid4().hex)
+        store.transition(cid, state='waiting_input')
+        state, model = resume(request, {'decision': 'configured'}, responses)
+    else:
+        store.event(cid, 'user/message', {'text': '继续', 'message_id': 'continue-daily-request'})
+        store.transition(cid, input={'kind': 'message', 'text': '继续', 'message_id': 'continue-daily-request'})
+        state, model = invoke(responses)
+    goal = store.session(cid)['goal']
+    assert goal['delivery']['targets'] == {'daily_news': 10, 'ai_digest': 1}
+    assert goal['authorized']['generate'] is True
+    assert goal['authorized']['save'] is False
+    assert goal['delivery']['save'] is False
+    assert any(m.id == 'original-daily-request' and m.content == text for m in model.requests[0])
+    assert executed == []
+
+
+def test_preflight_recovery_does_not_skip_a_new_cancellation(worker):
+    from backend.dialogue_worker import AgentRuntime
+    store, cid, *_ = worker
+    store.event(cid, 'user/message', {'text': '生成10条每日新闻', 'message_id': 'old-generation'})
+    store.event(cid, 'user/message', {'text': '不要生成，先解释功能', 'message_id': 'new-cancellation'})
+    store.transition(cid, input={'kind': 'resume'})
+    runtime = AgentRuntime(store, cid, store.session(cid)['execution_id'])
+    assert runtime.delivery_input()['text'] == '不要生成，先解释功能'
 
 
 def test_public_history_hides_reasoning_without_deleting_raw_canonical_messages(dialogue_store):

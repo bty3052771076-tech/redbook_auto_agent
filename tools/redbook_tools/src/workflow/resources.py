@@ -279,6 +279,9 @@ def _pressure(state: dict, sample: MemorySample, now: float) -> str:
         critical = critical or sample.commit_available < 256 * MIB
     state["low_samples"] = int(state.get("low_samples", 0)) + 1 if tight else 0
     state["critical_samples"] = int(state.get("critical_samples", 0)) + 1 if critical else 0
+    state['recovery_samples'] = int(state.get('recovery_samples', 0)) + 1 if not critical else 0
+    if previous == 'critical' and state['recovery_samples'] >= 3:
+        previous = 'tight'
     if sample.available >= 2 * GIB and not critical:
         state.setdefault("healthy_since", now)
         if now - state["healthy_since"] >= 30:
@@ -289,7 +292,7 @@ def _pressure(state: dict, sample: MemorySample, now: float) -> str:
         state.pop("healthy_since", None)
     if state["critical_samples"] >= 3 or sample.available < 256 * MIB:
         previous = "critical"
-    elif state["low_samples"] >= 3:
+    elif state["low_samples"] >= 3 and previous != 'critical':
         previous = "tight"
     state.update(pressure=previous, sampled_at=now)
     return previous
@@ -363,6 +366,7 @@ def memory_slot(kind: str, *, limit: int = 1, reserve_mb: int | None = None,
     root = coordination_root() / "data/runs/resource-admission"
     identifier, identity = uuid4().hex, process_identity(os.getpid())
     started, last_message = time.monotonic(), -30.0
+    memory_wait_started = None
     while True:
         if stop_event is not None and stop_event.is_set():
             from concurrent.futures import CancelledError
@@ -388,8 +392,8 @@ def memory_slot(kind: str, *, limit: int = 1, reserve_mb: int | None = None,
             committed = (sample.commit_available is None or
                          sample.commit_available >= reserve + 128 * MIB)
             heavy = kind in {"image", "browser", "service"} or (kind == "embedding" and reserve >= 384 * MIB)
-            admitted = (len(same) < cap and room and committed and
-                        not (pressure == "critical" and heavy))
+            memory_blocked = not room or not committed or (pressure == "critical" and heavy)
+            admitted = len(same) < cap and not memory_blocked
             if admitted:
                 leases[identifier] = {"pid": os.getpid(), "identity": identity, "kind": kind,
                                       "at": now, "reserve": reserve, "limit": max(1, int(limit))}
@@ -397,9 +401,16 @@ def memory_slot(kind: str, *, limit: int = 1, reserve_mb: int | None = None,
             write_state(root / "state.json", state)
         if admitted:
             break
-        elapsed = time.monotonic() - started
+        waiting_at = time.monotonic()
+        elapsed = waiting_at - started
+        # Healthy queueing behind an active request is not a memory shortage.
+        memory_wait_started = (waiting_at if memory_wait_started is None else memory_wait_started) if memory_blocked else None
+        max_wait = float(os.getenv('REDBOOK_MEMORY_WAIT_TIMEOUT_SECONDS') or 0)
+        if max_wait > 0 and memory_wait_started is not None and waiting_at - memory_wait_started >= max_wait:
+            raise RuntimeError(f'RESOURCE_MEMORY_WAIT_TIMEOUT: {kind} waited {elapsed:.0f}s; pressure={pressure}; no remote action started')
         if elapsed - last_message >= 15:
-            message = ("[auto] stage=资源等待 | in_progress | RESOURCE_MEMORY_WAIT "
+            reason = 'RESOURCE_MEMORY_WAIT' if memory_blocked else 'RESOURCE_QUEUE_WAIT'
+            message = (f"[auto] stage=资源等待 | in_progress | {reason} "
                        f"kind={kind} pressure={pressure} waited_s={elapsed:.0f}")
             (progress or print)(message)
             _record(kind, {"pressure": pressure, "waiting_seconds": round(elapsed),

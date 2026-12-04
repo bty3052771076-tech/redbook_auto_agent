@@ -27,6 +27,7 @@ class AnswerInput(BaseModel):
     version: int = Field(ge=1, strict=True)
     answer: str = Field(default='', max_length=4000)
     max_calls: int = Field(default=1, ge=1, le=20, strict=True)
+    refresh_model_env: bool = False
 
 
 class GoalInput(BaseModel):

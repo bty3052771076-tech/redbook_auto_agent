@@ -1,7 +1,10 @@
 from types import SimpleNamespace
 
+import pytest
+
 from src.config import LLMConfig
 from src.news.daily_news import NewsItem
+from src.storage.models import Post
 from src.workflow import create_post
 from src.workflow.create_post import (
     _daily_news_content_lacks_lead_event,
@@ -9,6 +12,28 @@ from src.workflow.create_post import (
     _daily_news_content_is_too_thin,
     _limit_daily_news_content,
 )
+from src.workflow.quality_gate import validate_post_batch
+
+
+@pytest.mark.parametrize("stamp,day", [
+    ("2026-12-03T15:59:59Z", "2026-12-03"),
+    ("2026-12-03T16:00:00Z", "2026-12-04"),
+    ("20261203T160000Z", "2026-12-04"),
+    ("2026-12-04T00:00:00+08:00", "2026-12-04"),
+    ("2026-12-03", "2026-12-03"),
+])
+def test_news_writer_and_draft_gate_agree_on_beijing_source_day(stamp, day):
+    item = NewsItem(title="公交加开夜间班次", url="https://example.com/bus", source="市政府",
+                    domain="example.com", seendate=stamp, description=None, content=None)
+    draft = "内容：市政府公布加开夜间公交班次的方案。\n评价：新班次可减少乘客夜间候车时间。\n日期：2026-12-01\n来源：市政府"
+    body = create_post._finalize_daily_news_body(draft, item, "每日新闻")
+    assert f"日期：{day}" in body
+    assert f"发布时间（北京时间）：{day}" in create_post._daily_news_prompt(item, "每日新闻")
+    post = Post(title=item.title, body=body,
+                platform={"news": {"picked": {"url": item.url, "seendate": stamp}}})
+    assert not validate_post_batch([post], expected_count=1).issues
+    post.body = body.replace(f"日期：{day}", "日期：2026-12-01")
+    assert [issue.code for issue in validate_post_batch([post], expected_count=1).issues] == ["source_date_mismatch"]
 
 
 def test_long_source_cannot_be_reduced_to_one_fact_fragment():

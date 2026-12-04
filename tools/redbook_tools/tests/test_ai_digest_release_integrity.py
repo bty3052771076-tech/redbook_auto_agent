@@ -9,6 +9,23 @@ from src.ai_digest.models import AIDigestBrief, AIUpdateItem
 from src.ai_digest.rank import ai_update_category
 
 
+@pytest.mark.parametrize('summary', [
+    '搜索结果称模型 API 上线，输入价格为每百万词元一美元。',
+    '搜索结果中的文章标题称模型已经上线，现有材料没有提供具体价格或计费条件。',
+])
+def test_search_only_claims_are_not_finished_digest_copy(summary):
+    item = AIUpdateItem(title='模型开放API服务', summary=summary, url='https://example.test/release')
+    with pytest.raises(ValueError, match='仅有搜索摘要'):
+        gen.validate_ai_digest_concrete_content(AIDigestBrief(items=[item]))
+    assert gen.stored_ai_digest_review_issues({'items': [item.model_dump()]})
+
+
+def test_search_product_update_is_not_confused_with_search_only_evidence():
+    item = AIUpdateItem(title='厂商更新搜索产品', summary='厂商为搜索结果增加来源链接，用户可以点击查看原始页面。',
+                        url='https://example.test/release')
+    gen.validate_ai_digest_concrete_content(AIDigestBrief(items=[item]))
+
+
 @pytest.fixture
 def saved_item():
     # Exact public item from artifact e26ff2b590d24c97b33ab4002d5f4e44.

@@ -64,6 +64,16 @@ def test_readonly_capability_discovery_does_not_request_generation_authority(wor
     assert any(isinstance(message, ToolMessage) for message in model.requests[1])
 
 
+@pytest.mark.parametrize('name,expected', [
+    ('list_drafts', 2), ('list_materials', 2), ('inspect_delivery', 2), ('capabilities', 1),
+])
+def test_dynamic_views_refresh_on_new_tool_call_but_static_discovery_is_cached(worker, name, expected):
+    store, cid, executed, _, invoke, _ = worker
+    state, _ = invoke([call(name, {}, 'before'), call(name, {}, 'after'), AIMessage(content='Checked.')])
+    assert state['state'] == 'idle'
+    assert len([row for row in store.actions(cid) if row['tool'] == name]) == expected
+
+
 def test_two_generation_rounds_keep_distinct_posts_and_approval(worker, tmp_path):
     store, cid, executed, result, invoke, resume = worker
     first, _ = invoke([call('generate_news', {'material_id': 'source-first', 'column': 'daily_news'}, 'reused-call')])

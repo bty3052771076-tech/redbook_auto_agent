@@ -1259,6 +1259,8 @@ def _ai_digest_item_content_issue(item: AIUpdateItem) -> str:
     summary = re.sub(r"\s+", " ", item.summary or "").strip()
     if not title or not summary:
         return "标题或摘要为空"
+    if re.search(r"搜索结果(?:中(?:的)?(?:文章)?标题)?(?:称|显示)|现有材料(?:未|没有)提供", title + " " + summary):
+        return "仅有搜索摘要或自述缺少原文证据，需核对原始发布内容后成稿"
     relation_issue = _library_release_relation_issue(item)
     if relation_issue:
         return relation_issue
@@ -1289,6 +1291,21 @@ def validate_ai_digest_concrete_content(brief: AIDigestBrief) -> None:
             + "；".join(issues[:3])
             + "。请补充原文中的发布内容、能力或结论，不能用‘披露相关变化’代替。"
         )
+
+
+def ai_digest_is_unqualified_fallback(digest: object) -> bool:
+    """判断 AI 资讯草稿是否为未经模型实质成稿或修复的失败兜底记录。"""
+    if not isinstance(digest, dict):
+        return False
+    mode = str(digest.get("generation_mode") or "").strip().lower()
+    if digest.get("fallback_unqualified") is True:
+        return True
+    if mode != "fallback":
+        return False
+    source_meta = digest.get("source_meta")
+    repair = source_meta.get("content_repair") if isinstance(source_meta, dict) else None
+    repair_status = str((repair or {}).get("status") or "").strip().lower()
+    return repair_status not in {"repaired", "qualified_subset"}
 
 
 def stored_ai_digest_review_issues(digest: object) -> list[str]:
@@ -1750,6 +1767,46 @@ def _build_ai_digest_impact_prompt(items: list[AIUpdateItem]) -> str:
     )
 
 
+def _invoke_ai_digest_llm(
+    cfg: LLMConfig,
+    messages: list,
+    *,
+    max_tokens: int,
+    temperature: float,
+    timeout: int,
+):
+    """统一调用写稿模型：存在平台快照时复用 RuntimeClient 协议适配器，否则回退标准接口。"""
+    snapshot = getattr(cfg, "platform_snapshot", None)
+    effective_max_tokens = minimax_output_tokens(cfg.model, max_tokens)
+    if snapshot:
+        from src.agent.capabilities.context_usage import invoke_observed
+        from src.model_platforms.integration import invoke as invoke_platform
+
+        return invoke_observed(
+            cfg,
+            messages,
+            lambda: invoke_platform(cfg, messages, max_tokens=effective_max_tokens, timeout=timeout),
+        )
+    model_kwargs: dict[str, object] = {
+        "model_provider": "openai",
+        "base_url": cfg.base_url,
+        "api_key": cfg.api_key,
+        "max_tokens": effective_max_tokens,
+        "timeout": timeout,
+    }
+    model_kwargs.update(_temperature_kwargs(cfg.model, temperature))
+    model_kwargs.update(
+        minimax_reasoning_options(
+            cfg.model,
+            effort=(snapshot or {}).get("parameters", {}).get("reasoning_effort"),
+        )
+    )
+    if (cfg.provider or "").strip().lower() == "volcengine":
+        model_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    model = init_chat_model(cfg.model, **model_kwargs)
+    return model.invoke(messages)
+
+
 def evaluate_ai_digest_impact_with_llm(
     cfgs: list[LLMConfig],
     items: list[AIUpdateItem],
@@ -1781,27 +1838,19 @@ def evaluate_ai_digest_impact_with_llm(
             ("user", "{user_prompt}"),
         ]
     )
+    from src.model_platforms.security import PlatformError
+
     last_exc: Exception | None = None
     for cfg in cfgs:
         try:
-            model_kwargs = {
-                "model_provider": "openai",
-                "base_url": cfg.base_url,
-                "api_key": cfg.api_key,
-                "max_tokens": minimax_output_tokens(
-                    cfg.model, min(AI_DIGEST_LLM_MAX_TOKENS, max(4000, len(items) * 180)),
-                ),
-                "timeout": request_timeout,
-            }
-            model_kwargs.update(_temperature_kwargs(cfg.model, 0))
-            model_kwargs.update(minimax_reasoning_options(
-                cfg.model, effort=(getattr(cfg, "platform_snapshot", None) or {}).get("parameters", {}).get("reasoning_effort"),
-            ))
-            if (cfg.provider or "").strip().lower() == "volcengine":
-                model_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-            model = init_chat_model(cfg.model, **model_kwargs)
             messages = prompt.format_messages(user_prompt=_build_ai_digest_impact_prompt(items))
-            response = model.invoke(messages)
+            response = _invoke_ai_digest_llm(
+                cfg,
+                messages,
+                max_tokens=min(AI_DIGEST_LLM_MAX_TOKENS, max(4000, len(items) * 180)),
+                temperature=0,
+                timeout=request_timeout,
+            )
             content = response.content if hasattr(response, "content") else str(response)
             llm_rows = parse_ai_digest_impact_json(content, candidate_count=len(items))
             merged: dict[str, dict[str, object]] = {}
@@ -1826,7 +1875,17 @@ def evaluate_ai_digest_impact_with_llm(
                 "model": cfg.model,
                 "error": "",
             }
+        except PlatformError as exc:
+            if exc.code == "MODEL_TIMEOUT":
+                # Impact ranking is optional; the writer still uses the frozen model.
+                last_exc = exc
+                break
+            if getattr(cfg, "platform_snapshot", None):
+                raise
+            continue
         except Exception as exc:
+            if getattr(cfg, "platform_snapshot", None):
+                raise
             last_exc = exc
             continue
     return deterministic, {
@@ -2051,30 +2110,35 @@ def generate_ai_digest_brief_with_llm(
             ("user", "{user_prompt}\n\n简报日期：{date}"),
         ]
     )
+    from src.model_platforms.security import PlatformError
+
     last_exc: Exception | None = None
     for cfg in cfgs:
         try:
-            model_kwargs = {
-                "model_provider": "openai",
-                "base_url": cfg.base_url,
-                "api_key": cfg.api_key,
-                "max_tokens": minimax_output_tokens(cfg.model, AI_DIGEST_LLM_MAX_TOKENS),
-                "timeout": request_timeout,
-            }
-            model_kwargs.update(_temperature_kwargs(cfg.model, 0.2))
-            model_kwargs.update(minimax_reasoning_options(
-                cfg.model, effort=(getattr(cfg, "platform_snapshot", None) or {}).get("parameters", {}).get("reasoning_effort"),
-            ))
-            # Ark models can otherwise spend the whole output allowance on
-            # hidden reasoning and return an empty final message.  The digest
-            # is a constrained JSON transformation, so direct answering is
-            # both faster and more reliable here.
-            if (cfg.provider or "").strip().lower() == "volcengine":
-                model_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-            model = init_chat_model(
-                cfg.model,
-                **model_kwargs,
-            )
+            has_snapshot = bool(getattr(cfg, "platform_snapshot", None))
+            model = None
+            if not has_snapshot:
+                model_kwargs = {
+                    "model_provider": "openai",
+                    "base_url": cfg.base_url,
+                    "api_key": cfg.api_key,
+                    "max_tokens": minimax_output_tokens(cfg.model, AI_DIGEST_LLM_MAX_TOKENS),
+                    "timeout": request_timeout,
+                }
+                model_kwargs.update(_temperature_kwargs(cfg.model, 0.2))
+                model_kwargs.update(minimax_reasoning_options(
+                    cfg.model, effort=(getattr(cfg, "platform_snapshot", None) or {}).get("parameters", {}).get("reasoning_effort"),
+                ))
+                # Ark models can otherwise spend the whole output allowance on
+                # hidden reasoning and return an empty final message.  The digest
+                # is a constrained JSON transformation, so direct answering is
+                # both faster and more reliable here.
+                if (cfg.provider or "").strip().lower() == "volcengine":
+                    model_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+                model = init_chat_model(
+                    cfg.model,
+                    **model_kwargs,
+                )
             print(
                 f"[ai-digest-llm] provider={cfg.provider} model={cfg.model} "
                 f"base_url={cfg.base_url} timeout={request_timeout}s",
@@ -2110,7 +2174,16 @@ def generate_ai_digest_brief_with_llm(
                         f"[ai-digest-llm] stage=request attempt={attempt}/2 timeout={request_timeout}s",
                         flush=True,
                     )
-                    resp = model.invoke(messages)
+                    if has_snapshot:
+                        resp = _invoke_ai_digest_llm(
+                            cfg,
+                            messages,
+                            max_tokens=AI_DIGEST_LLM_MAX_TOKENS,
+                            temperature=0.2,
+                            timeout=request_timeout,
+                        )
+                    else:
+                        resp = model.invoke(messages)
                     text = resp.content if hasattr(resp, "content") else str(resp)
                     if current_brief is not None:
                         current_brief, repair_issues = _apply_ai_digest_repairs(
@@ -2141,6 +2214,10 @@ def generate_ai_digest_brief_with_llm(
                     validate_ai_digest_concrete_content(current_brief)
                     render_ai_digest_body(current_brief)
                     return current_brief
+                except PlatformError:
+                    if has_snapshot:
+                        raise
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     if attempt < 2:
@@ -2148,6 +2225,10 @@ def generate_ai_digest_brief_with_llm(
                             f"[ai-digest-llm] retry=2 reason={type(exc).__name__}: {exc}",
                             flush=True,
                         )
+        except PlatformError:
+            if getattr(cfg, "platform_snapshot", None):
+                raise
+            continue
         except Exception as exc:
             last_exc = exc
             continue

@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict, replace
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
+from decimal import Decimal
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
 from threading import RLock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from jsonschema import Draft202012Validator
 
@@ -57,6 +59,95 @@ def _redact(value, env):
             return [clean(v) for v in item]
         return item
     return clean(value)
+
+
+class _ResultContractError(ValueError):
+    def __init__(self, path):
+        self.path = path
+        super().__init__("Tool result does not match the JSON contract")
+
+
+def _normalize_result(value, tool, path=()):
+    location = "$" + "".join(f"[{key}]" if isinstance(key, int) else
+        "." + key if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) else ".[key]" for key in path)
+    row = tool == "knowledge_search" and len(path) >= 3 and path[0] == "rows" and isinstance(path[1], int)
+    metadata = row and path[2] == "metadata" and len(path) > 3
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise _ResultContractError(location)
+        # RRF scores are numbers; open document metadata retains exact decimals.
+        if row and path[2:] == ("score",):
+            number = float(value)
+            if not math.isfinite(number):
+                raise _ResultContractError(location)
+            return number
+        if metadata:
+            return str(value)
+        raise _ResultContractError(location)
+    if isinstance(value, UUID) and (metadata or row and path[2:] in (("record_id",), ("chunk_id",))):
+        return str(value)
+    if isinstance(value, (date, datetime)) and (metadata or row and path[2:] in (
+            ("source_published_at",), ("observed_at",))):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        raise _ResultContractError(location)
+    if isinstance(value, dict):
+        if any(not isinstance(key, str) for key in value):
+            raise _ResultContractError(location)
+        return {key: _normalize_result(item, tool, (*path, key)) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_result(item, tool, (*path, index)) for index, item in enumerate(value)]
+    raise _ResultContractError(location)
+
+
+def _persist_result(result, name, context, env, directory, side_effect_state):
+    try:
+        result = _normalize_result({**result, "tool": name, "action_id": context["action_id"],
+                                    "side_effect_state": side_effect_state}, name)
+        result = _redact(result, env)
+        json.dumps(result, allow_nan=False)
+        atomic_json(directory / "result.json", result)
+    except Exception as exc:
+        # Never include the offending value or exception text: either may contain documents or credentials.
+        if side_effect_state == 'local_confirmed':
+            side_effect_state = 'unknown'
+        result = {"ok": False, "status": "uncertain" if side_effect_state == "unknown" else "failed",
+            "tool": name, "action_id": context["action_id"], "error_code": "RESULT_SERIALIZATION_FAILED",
+            "retryable": False, "side_effect_state": side_effect_state,
+            "error": {"code": "RESULT_SERIALIZATION_FAILED", "message": "Tool result could not be persisted",
+                      "field_path": exc.path if isinstance(exc, _ResultContractError) else "$",
+                      "exception_type": type(exc).__name__}}
+        try:
+            atomic_json(directory / "result.json", result)
+        except Exception:
+            result["result_persisted"] = False
+            try:
+                _OUTPUT.write(json.dumps({"type": "tool_result_error", "action_id": context["action_id"],
+                                          "tool": name, "result": result}, allow_nan=False) + "\n")
+                _OUTPUT.flush()
+            except (OSError, ValueError):
+                pass
+    return result
+
+
+def _image_policy_error(exc):
+    from src.images.minimax_images import MiniMaxImageAPIError
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, MiniMaxImageAPIError) and exc.code == "1026":
+            return {"provider": "minimax", "provider_code": exc.code,
+                    "provider_message": exc.message, "provider_status": exc.status}
+        match = re.search(r"MiniMax image API error:\s*(?:(\d{3}):\s*)?1026:\s*(input new_sensitive)\b", str(exc), re.I)
+        if match:
+            return {"provider": "minimax", "provider_code": "1026", "provider_message": match[2],
+                    "provider_status": int(match[1]) if match[1] else None}
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return None
 
 
 def _progress(env, **event):
@@ -207,8 +298,23 @@ def _news_search(arguments, context, env):
 def _list_materials(arguments, context):
     from src.news.daily_news import NewsItem, filter_recent_news_items, _relevance_score
     from src.news.history import collect_used_news_url_keys, filter_used_news_items, normalize_news_url_key
+    from src.storage.files import load_post
     directory = _private_directory(context['session_directory']) / 'materials'
-    used = collect_used_news_url_keys()
+    used = set(collect_used_news_url_keys())
+    used_material_ids = set(context.get('used_material_ids') or ())
+    for active_pid in context.get('delivery_post_ids', []):
+        try:
+            existing = load_post(active_pid)
+        except FileNotFoundError:
+            continue
+        news_meta = (existing.platform or {}).get('news') or {}
+        if isinstance(news_meta, dict):
+            if news_meta.get('material_id'):
+                used_material_ids.add(str(news_meta['material_id']))
+            for u in (news_meta.get('source_url'), (news_meta.get('picked') or {}).get('url')):
+                norm = normalize_news_url_key(u)
+                if norm:
+                    used.add(norm)
     rows, seen, skipped = [], set(), 0
     for path in sorted(directory.glob('*.json')):
         try:
@@ -219,6 +325,9 @@ def _list_materials(arguments, context):
                     or saved.get('namespace') != context['namespace']
                     or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', path.stem)):
                 raise ValueError('MATERIAL_SCOPE_DENIED')
+            if path.stem in used_material_ids:
+                skipped += 1
+                continue
             item = NewsItem(**saved['item'])
             fresh, _ = filter_recent_news_items([item], max_age_days=int(saved['days']), now=_now(context))
             fresh, _ = filter_used_news_items(fresh, used)
@@ -243,8 +352,9 @@ def _list_materials(arguments, context):
 
 
 def _generate_news(arguments, context, env):
-    from src.news.daily_news import NewsItem, filter_recent_news_items, _cjk_story_event_signature, _same_cjk_story_event
-    from src.news.history import collect_used_news_url_keys, filter_used_news_items
+    from backend.dialogue_batch import same_news_story_items
+    from src.news.daily_news import NewsItem, filter_recent_news_items
+    from src.news.history import collect_used_news_url_keys, filter_used_news_items, normalize_news_url_key
     from src.config import load_llm_configs
     from src.storage.files import iter_posts, save_revision
     from src.storage.models import Revision, RevisionSource
@@ -262,14 +372,28 @@ def _generate_news(arguments, context, env):
     fresh, _ = filter_used_news_items(fresh, collect_used_news_url_keys())
     if not fresh:
         raise CapabilityError("MATERIAL_STALE_OR_USED", "The selected material is stale, undated or already used")
-    signature = _cjk_story_event_signature(item)
+    item_url_key = normalize_news_url_key(item.url)
+    active_ids = set(context.get("delivery_post_ids") if "delivery_post_ids" in context else context.get("owned_post_ids", []))
     for previous in iter_posts():
-        if not (previous.uploaded or previous.id in context.get("owned_post_ids", [])):
+        if not (previous.uploaded or previous.id in active_ids):
             continue
-        picked = previous.platform.get("news", {}).get("picked")
-        if isinstance(picked, dict) and picked.get("title"):
-            old = NewsItem(**{"url": "", **{key: value for key, value in picked.items() if key in NewsItem.__dataclass_fields__}})
-            if _same_cjk_story_event(signature, _cjk_story_event_signature(old)):
+        news_meta = previous.platform.get("news") or {}
+        if not isinstance(news_meta, dict):
+            continue
+        if news_meta.get("material_id") == arguments["material_id"]:
+            raise CapabilityError("MATERIAL_DUPLICATE", "This material ID already has an active or delivered draft")
+        picked = news_meta.get("picked")
+        prev_url = str((picked or {}).get("url") or news_meta.get("source_url") or "")
+        if item_url_key and prev_url and normalize_news_url_key(prev_url) == item_url_key:
+            raise CapabilityError("MATERIAL_DUPLICATE", "This source URL already has an active or delivered draft")
+        if isinstance(picked, dict) and (picked.get("title") or prev_url):
+            old = NewsItem(**{
+                "title": str(picked.get("title") or previous.title or ""),
+                "url": prev_url,
+                **{key: value for key, value in picked.items()
+                   if key in NewsItem.__dataclass_fields__ and key not in {"title", "url"}},
+            })
+            if same_news_story_items(item, old):
                 raise CapabilityError("MATERIAL_DUPLICATE", "This event already has a retained or delivered draft")
     configs = load_llm_configs()
     progress = lambda stage, status, detail: _progress(env, stage=stage, status=status, detail=detail)
@@ -296,9 +420,17 @@ def _generate_news(arguments, context, env):
 def _generate_digest(arguments, context, env, dispatcher):
     column = arguments["column"]
     if column == "ai_digest":
+        from src.storage.files import load_post
         from src.workflow.create_post import create_daily_ai_digest_posts
+        replacing = None
+        replacing_id = context.get("replacing_post_id")
+        if replacing_id and replacing_id in context.get("owned_post_ids", []):
+            try:
+                replacing = load_post(replacing_id)
+            except FileNotFoundError:
+                replacing = None
         return create_daily_ai_digest_posts(asset_paths=[], count=1, auto_image=False,
-            prompt_hint=arguments.get("instructions", ""), lookback_days=2)
+            prompt_hint=arguments.get("instructions", ""), lookback_days=2, replacing_post=replacing)
     if column == "ai_wool":
         from src.wool.workflow import create_daily_wool_posts
         return create_daily_wool_posts(count=1, prompt_hint=arguments.get("instructions", ""),
@@ -325,16 +457,34 @@ def _generate_digest(arguments, context, env, dispatcher):
         runtime.release()
 
 
-def _retain(posts, context):
+def _retain(posts, context, column):
+    from src.ai_digest.generate import ai_digest_is_unqualified_fallback
+    from src.publish.draft_delivery import content_revision_fingerprint
     from src.storage.files import save_post
     if len(posts) > 1:
         raise CapabilityError("SINGLE_POST_CONTRACT", "A bounded tool unexpectedly returned multiple drafts")
+    if not posts:
+        return {"post_ids": [], "posts": [], "gap": True, "empty_result": True,
+                "outcome": "no_qualified_items", "reason": "当日无可核验且符合条件的候选条目"}
+    extra: dict[str, object] = {}
     for post in posts:
-        post.platform["dialogue"] = {key: context[key] for key in
-            ("conversation_id", "thread_id", "action_id", "namespace")}
+        post.platform["dialogue"] = {**{key: context[key] for key in
+            ("conversation_id", "thread_id", "action_id", "namespace")},
+            "batch_date": _now(context).date().isoformat(), "column": column}
         save_post(post)
+        extra["revision_fingerprint"] = content_revision_fingerprint(post)
+        digest = post.platform.get("ai_digest") if isinstance(post.platform, dict) else None
+        if isinstance(digest, dict):
+            unqualified = ai_digest_is_unqualified_fallback(digest)
+            extra["generation_mode"] = str(digest.get("generation_mode") or "llm")
+            if digest.get("llm_error"):
+                extra["llm_error"] = str(digest["llm_error"])[:500]
+            extra["fallback_unqualified"] = unqualified
+            extra["quality_passed"] = not unqualified
+            if unqualified:
+                extra["recovery_hint"] = "当前AI资讯为写稿失败后的兜底记录，不可直接交付；请调用 revise_draft 基于保留信源重新成稿，或调用 replace_local_draft 替换。"
     return {"post_ids": [post.id for post in posts], "posts": [post.model_dump(mode="json") for post in posts],
-            "gap": not bool(posts)}
+            "gap": False, **extra}
 
 
 def _review(post, context):
@@ -344,8 +494,17 @@ def _review(post, context):
     from src.global_map.review import stored_global_map_review_issues
     from src.publish.draft_delivery import content_revision_fingerprint
     errors = list(validate_post(post).errors)
-    errors.extend(issue.message for issue in validate_post_batch([post], expected_count=1,
-        historical_posts=iter_posts()).issues)
+    readiness = [error for error in errors if error == "at least 1 image asset is required" and not post.assets]
+    image_meta = post.platform.get("images")
+    if not isinstance(image_meta, list):
+        image_meta = [post.platform.get("image")]
+    missing_provenance = not post.assets and not any(
+        isinstance(item, dict) and item.get("provider") for item in image_meta)
+    issues = validate_post_batch([post], expected_count=1, historical_posts=iter_posts()).issues
+    for issue in issues:
+        errors.append(issue.message)
+        if issue.code == "ai_image_required" and missing_provenance:
+            readiness.append(issue.message)
     if post.platform.get("news"):
         from src.news.daily_news import NewsItem, filter_recent_news_items
         picked = post.platform["news"].get("picked") or {}
@@ -360,7 +519,9 @@ def _review(post, context):
             errors.extend(_daily_wow_source_issues([post]))
     if post.platform.get("ai_digest"):
         from apps.cli import _agent_ai_digest_review_issues
-        errors.extend(_agent_ai_digest_review_issues(post, min_official=0))
+        from backend.dialogue_batch import post_batch_date
+        pub_day = post_batch_date(post) or _now(context).date().isoformat()
+        errors.extend(_agent_ai_digest_review_issues(post, min_official=0, publication_date=pub_day))
     if "global_map" in post.platform:
         errors.extend(stored_global_map_review_issues(post.platform["global_map"]))
     from apps.cli import (image_score_gate_required, _local_ai_digest_vision_result,
@@ -374,6 +535,8 @@ def _review(post, context):
                 and vision.get("ok") and int(vision.get("score") or 0) >= 70):
             errors.append("VISION_REVIEW_REQUIRED: the configured mandatory image review has no passing current result")
     return {"post_id": post.id, "passed": not errors, "errors": list(dict.fromkeys(errors)),
+            "readiness_errors": list(dict.fromkeys(readiness)),
+            "issue_codes": list(dict.fromkeys(issue.code for issue in issues)),
             "revision_fingerprint": content_revision_fingerprint(post), "image_score_mode": "required" if required else "advisory"}
 
 
@@ -422,7 +585,7 @@ def _sync_account(arguments, context, manager, dispatcher):
 
 
 def _readback_evidence(execution, post):
-    if execution.result != "saved_draft" or execution.post_id != post.id:
+    if execution.result not in {"saved_draft", "verified_draft"} or execution.post_id != post.id:
         return None
     for step in execution.steps:
         if step.name != "readback_saved_draft" or step.status != "success":
@@ -432,6 +595,14 @@ def _readback_evidence(execution, post):
         if match and int(match[1]) == int(match[2]) == len(post.assets) and int(match[1]) > 0:
             return {"execution_id": execution.id, "step": step.name, "title_ok": True, "body_ok": True,
                     "actual_image_count": int(match[1]), "expected_image_count": int(match[2])}
+        if execution.result == 'verified_draft':
+            try:
+                readback = json.loads(step.detail)
+            except (ValueError, TypeError):
+                continue
+            if (isinstance(readback, dict) and all(readback.get(k) is True for k in ('read_only', 'title_ok', 'body_ok', 'image_ok'))
+                    and readback.get('actual_image_count') == readback.get('expected_image_count') == len(post.assets) > 0):
+                return {**readback, 'execution_id': execution.id, 'step': step.name}
     return None
 
 
@@ -474,6 +645,16 @@ def _save_draft(post, context, dispatcher):
     from src.publish.draft_delivery import content_revision_fingerprint
     # Keep receipt recheck, submission and receipt commit inside the same shared lock.
     version = content_revision_fingerprint(post)
+    phase_path = _private_directory(context["directory"]) / "phase.json"
+    initial_phase = {**_save_phase_identity(post, context), "phase": "not_started"}
+    if phase_path.exists():
+        try:
+            previous_phase = json.loads(phase_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous_phase = None
+        if previous_phase != initial_phase:
+            raise CapabilityError("DRAFT_SAVE_UNCERTAIN", "Existing action phase requires reconciliation; do not replay")
+    atomic_json(phase_path, initial_phase)
     with xhs_upload_slot():
         dispatcher.check("builtin:xhs.drafts.save_batch", "upload")
         current = load_post(post.id)
@@ -482,23 +663,53 @@ def _save_draft(post, context, dispatcher):
         return _save_draft_locked(current, context, dispatcher)
 
 
+def _save_phase_identity(post, context):
+    from src.publish.draft_delivery import content_revision_fingerprint
+    profile = os.environ.get("XHS_CHROME_USER_DATA_DIR", "")
+    return {"action_id": context["action_id"], "tool": "save_draft", "post_id": post.id,
+            "revision": content_revision_fingerprint(post),
+            "profile": os.path.normcase(str(Path(profile).resolve())) if profile else ""}
+
+
+def _save_side_effect_state(arguments, context):
+    try:
+        identity = _save_phase_identity(_owned_post(arguments, context), context)
+        phase = json.loads((_private_directory(context["directory"]) / "phase.json").read_text(encoding="utf-8"))
+        if not isinstance(phase, dict) or any(phase.get(key) != value for key, value in identity.items()):
+            return "unknown"
+        return {"not_started": "not_started", "write_started": "unknown",
+                "confirmed": "write_confirmed"}.get(phase.get("phase"), "unknown")
+    except Exception:
+        return "unknown"
+
+
 def _save_draft_locked(post, context, dispatcher):
     from src.storage.files import save_post, list_executions
     from src.storage.models import Execution, PostStatus, now_iso
     from src.publish.draft_delivery import has_current_draft_receipt, content_revision_fingerprint
     from src.publish.playwright_steps import _run_save_draft_sync_unlocked
+    phase_path = _private_directory(context["directory"]) / "phase.json"
+    identity = _save_phase_identity(post, context)
     if not os.environ.get("XHS_CHROME_USER_DATA_DIR"):
         raise CapabilityError("PROFILE_NOT_CONFIGURED", "Configure the dedicated browser profile before saving")
     review = _review(post, context)
     if not review["passed"]:
-        raise CapabilityError("DRAFT_REVIEW_FAILED", "; ".join(review["errors"][:5]))
+        needs_image = (bool(review["errors"]) and not post.assets
+                       and all(e in review.get("readiness_errors", []) for e in review["errors"]))
+        return {"ok": False, "status": "failed", "error_code": "DRAFT_REVIEW_FAILED",
+                "error": "; ".join(review["errors"][:5]), "errors": review["errors"],
+                "post_id": post.id, "revision_fingerprint": identity["revision"], "review": review,
+                **({"next_action": "create_image", "instruction": "只缺配图，先为当前稿件生图，不要重写或替换新闻。"}
+                   if needs_image else {})}
     if has_current_draft_receipt(post, platform="xhs"):
         receipt = post.platform["xhs_draft"]
         previous = next((item for item in list_executions(post.id) if item.id == receipt.get("execution_id")), None)
         evidence = _readback_evidence(previous, post) if previous else None
         if not evidence:
             raise CapabilityError("DRAFT_RECEIPT_UNCERTAIN", "Existing fingerprint has no retained positive platform read-back evidence; do not upload again")
+        atomic_json(phase_path, {**identity, "phase": "confirmed"})
         return {"post_ids": [post.id], "post_id": post.id, "receipt": receipt, "already_current": True,
+                "revision_fingerprint": receipt["revision_fingerprint"],
                 "platform_receipt_confirmed": True, "readback_evidence": evidence}
     if post.platform.get("xhs_draft"):
         raise CapabilityError("DRAFT_REPLACEMENT_REQUIRED", "An older remote version exists; do not create a second draft")
@@ -512,6 +723,7 @@ def _save_draft_locked(post, context, dispatcher):
 
     dispatcher.check("builtin:xhs.drafts.save_batch", "upload")
     # The caller holds the existing xhs_upload_slot; use its original browser implementation.
+    atomic_json(phase_path, {**identity, "phase": "write_started"})
     execution = _run_save_draft_sync_unlocked(post, assets=[asset.path for asset in post.assets],
         dry_run=False, login_hold=0, wait_timeout_ms=120000, headless=True,
         execution=Execution(post_id=post.id, result="pending"), progress_callback=progress)
@@ -525,8 +737,250 @@ def _save_draft_locked(post, context, dispatcher):
     save_post(post)
     if not has_current_draft_receipt(post, platform="xhs"):
         raise CapabilityError("DRAFT_RECEIPT_UNCERTAIN", "The stored receipt does not match the retained content revision")
+    atomic_json(phase_path, {**identity, "phase": "confirmed"})
     return {"post_ids": [post.id], "post_id": post.id, "receipt": post.platform["xhs_draft"],
+            "revision_fingerprint": post.platform["xhs_draft"]["revision_fingerprint"],
             "platform_receipt_confirmed": True, "readback_evidence": evidence}
+
+
+def _revise_ai_digest_draft(post, arguments, context):
+    """保持原始信源 URL、发布日期窗口与图卡完全一致地修订或重成稿 AI 资讯草稿。"""
+    from shutil import copy2
+    from backend.dialogue_batch import post_batch_date
+    from src.ai_digest.render import render_ai_digest_cards
+    from src.ai_digest.generate import (
+        AI_DIGEST_BODY_LIMIT,
+        _ai_digest_repair_context,
+        _apply_ai_digest_repairs,
+        ai_digest_is_unqualified_fallback,
+        generate_ai_digest_brief_with_llm,
+        render_ai_digest_body,
+        repair_ai_digest_brief_with_llm,
+        validate_ai_digest_concrete_content,
+    )
+    from src.ai_digest.models import AIDigestBrief, AIUpdateItem
+    from src.config import load_llm_configs
+    from src.publish.draft_delivery import content_revision_fingerprint
+    from src.storage.files import post_dir, save_post, save_revision
+    from src.storage.models import PostStatus, Revision, now_iso
+    from src.workflow.content_evidence import ai_digest_items_in_beijing_window
+    from src.workflow.create_post import _ai_digest_post_title, _build_asset_infos
+
+    digest = dict(post.platform.get('ai_digest') or {})
+    raw_items = digest.get('items')
+    if not isinstance(raw_items, list) or not raw_items:
+        raise CapabilityError('DRAFT_REPAIR_UNSUPPORTED', 'AI digest draft has no retained source items to revise')
+    source_items = [AIUpdateItem.model_validate(item) for item in raw_items]
+    batch_day = post_batch_date(post) or _now(context).date().isoformat()
+    valid_items, date_meta = ai_digest_items_in_beijing_window(
+        source_items, publication_date=batch_day, now=_now(context)
+    )
+    if not valid_items:
+        return {
+            'ok': False, 'status': 'failed', 'error_code': 'AI_DIGEST_SOURCE_EXPIRED',
+            'errors': [f"保留条目均不在北京时间窗口 {date_meta['earliest_date']}..{batch_day} 内，请调用 replace_local_draft 重新采集"],
+            'unchanged': True,
+        }
+    retain_urls = arguments.get('retain_urls')
+    if retain_urls is not None:
+        available_urls = {item.url for item in valid_items}
+        if (not isinstance(retain_urls, list) or not retain_urls
+                or any(not isinstance(url, str) or url not in available_urls for url in retain_urls)
+                or len(set(retain_urls)) != len(retain_urls)):
+            return {'ok': False, 'status': 'failed', 'error_code': 'UNMATCHED_SOURCE_URL',
+                    'errors': ['retain_urls 必须为非空且不重复的已保留、仍在日期窗口内的来源 URL'],
+                    'unchanged': True}
+        valid_items = [item for item in valid_items if item.url in retain_urls]
+    brief_raw = digest.get('brief')
+    current_brief = (
+        AIDigestBrief.model_validate(brief_raw).model_copy(update={'items': valid_items, 'date': batch_day})
+        if isinstance(brief_raw, dict) and brief_raw.get('items')
+        else AIDigestBrief(title=post.title or '每日AI讯息', date=batch_day, items=valid_items)
+    )
+    patch_items = arguments.get('items')
+    if patch_items:
+        source_by_url = {item.url: item for item in valid_items}
+        patch_urls = {row['url'] for row in patch_items}
+        target_issues = {
+            idx: '用户或主控指定按原始信源修订该条目'
+            for idx, item in enumerate(current_brief.items)
+            if item.url in patch_urls
+        }
+        if not target_issues or len(target_issues) != len(patch_urls):
+            return {
+                'ok': False, 'status': 'failed', 'error_code': 'UNMATCHED_SOURCE_URL',
+                'errors': ['items 中的 url 必须精确匹配草稿已保留的原始来源 URL，不得增删或替换信源'],
+                'unchanged': True,
+            }
+        repaired_brief, remaining = _apply_ai_digest_repairs(
+            json.dumps({'items': patch_items}, ensure_ascii=False),
+            current_brief, source_by_url, target_issues,
+        )
+        if remaining:
+            return {
+                'ok': False, 'status': 'failed', 'error_code': 'DRAFT_REVIEW_FAILED',
+                'errors': [f'第{idx + 1}条：{msg}' for idx, msg in remaining.items()],
+                'unchanged': True,
+            }
+    else:
+        cfgs = load_llm_configs()
+        _, existing_issues = _ai_digest_repair_context(current_brief, valid_items)
+        if ai_digest_is_unqualified_fallback(digest) or not existing_issues:
+            repaired_brief = generate_ai_digest_brief_with_llm(
+                cfgs, valid_items, target_count=len(valid_items), date=batch_day,
+            )
+        else:
+            repaired_brief = repair_ai_digest_brief_with_llm(cfgs, current_brief, valid_items)
+
+    try:
+        validate_ai_digest_concrete_content(repaired_brief)
+    except ValueError as exc:
+        return {'ok': False, 'status': 'failed', 'error_code': 'DRAFT_REVIEW_FAILED',
+                'errors': [str(exc)], 'unchanged': True}
+
+    source_meta = dict(digest.get('source_meta') or {})
+    rendered_body = render_ai_digest_body(repaired_brief, selection_meta=source_meta)
+    if len(rendered_body) > AI_DIGEST_BODY_LIMIT:
+        return {'ok': False, 'status': 'failed', 'error_code': 'AI_DIGEST_BODY_LIMIT',
+                'errors': [f'修订后正文长度 {len(rendered_body)} 超过上限 {AI_DIGEST_BODY_LIMIT}'],
+                'unchanged': True}
+
+    staging_cards_dir = Path(context['directory']) / 'staged_cards'
+    staged_paths = render_ai_digest_cards(repaired_brief, staging_cards_dir)
+
+    candidate = post.model_copy(deep=True)
+    candidate.title = arguments.get('title') or _ai_digest_post_title(repaired_brief)
+    candidate.body = rendered_body
+    candidate.assets = _build_asset_infos(staged_paths)
+    candidate.platform['ai_digest'] = {
+        **digest,
+        'actual_items': len(repaired_brief.items),
+        'generation_mode': 'llm',
+        'llm_error': '',
+        'fallback_unqualified': False,
+        'brief': repaired_brief.model_dump(),
+        'items': [item.model_dump() for item in repaired_brief.items],
+    }
+    review = _review(candidate, context)
+    blocking = [error for error in review['errors'] if error not in review.get('readiness_errors', [])]
+    if not review['passed'] and (blocking or not review['errors']):
+        return {'ok': False, 'status': 'failed', 'error_code': 'DRAFT_REVIEW_FAILED',
+                'errors': blocking, 'unchanged': True}
+
+    # Commit the reviewed bytes without overwriting assets referenced by the old revision.
+    final_assets_dir = post_dir(post.id) / 'assets' / context['action_id']
+    final_assets_dir.mkdir(parents=True, exist_ok=True)
+    final_paths = [Path(copy2(path, final_assets_dir / Path(path).name)) for path in staged_paths]
+    candidate.assets = _build_asset_infos(final_paths)
+    save_revision(Revision(post_id=post.id, content={
+        'before': post.model_dump(mode='json'),
+        'after': {'title': candidate.title, 'body': candidate.body,
+                  'items': candidate.platform['ai_digest']['items']},
+        'action_id': context['action_id'],
+    }))
+    candidate.updated_at = now_iso()
+    candidate.status = PostStatus.draft
+    candidate.platform.pop('quality_gate', None)
+    save_post(candidate)
+    final_review = _review(candidate, context)
+    return {
+        'post_id': candidate.id, 'post_ids': [candidate.id],
+        'post': candidate.model_dump(mode='json'),
+        'review': final_review,
+        'revision_fingerprint': content_revision_fingerprint(candidate),
+        'generation_mode': 'llm',
+        'fallback_unqualified': False,
+        'review_invalidated': True,
+        'delivery_ready': bool(final_review['passed']),
+    }
+
+
+def _revise_draft(post, arguments, context, dispatcher=None):
+    from src.storage.files import save_post, save_revision, load_post, post_dir
+    from src.storage.models import Revision, PostStatus, now_iso
+    from src.publish.draft_delivery import content_revision_fingerprint
+    from src.workflow.resources import shared_lock
+    with shared_lock(post_dir(post.id) / 'revision.lock'):
+        post = load_post(post.id)
+        if post.platform.get('xhs_draft') or post.uploaded or post.status == PostStatus.published:
+            raise CapabilityError('DRAFT_ALREADY_DELIVERED', 'Do not revise an existing platform version')
+        if content_revision_fingerprint(post) != arguments['expected_revision']:
+            raise CapabilityError('DRAFT_VERSION_CHANGED', 'Inspect the latest version before revising')
+        if post.platform.get('ai_digest'):
+            if dispatcher is not None:
+                dispatcher.check('builtin:ai.generate', 'generate')
+            return _revise_ai_digest_draft(post, arguments, context)
+        if not post.platform.get('news') or not any(k in arguments for k in ('title', 'body')):
+            raise CapabilityError('DRAFT_REPAIR_UNSUPPORTED', 'News revisions require title or body; AI digest requires ai_digest metadata')
+        if dispatcher is not None:
+            news_col = (post.platform.get('news') or {}).get('column')
+            dispatcher.check('builtin:wow.generate' if news_col == 'daily_wow' else 'builtin:news.generate', 'generate')
+        candidate = post.model_copy(deep=True)
+        for field in ('title', 'body'):
+            if field in arguments:
+                setattr(candidate, field, arguments[field])
+        from src.news.daily_news import NewsItem
+        from src.workflow.create_post import _daily_news_has_unsupported_numeric_claim, _daily_news_body_quality_fields
+        picked = post.platform['news'].get('picked') or {}
+        source = NewsItem(**{'title': '', 'url': '', **{
+            k: v for k, v in picked.items() if k in NewsItem.__dataclass_fields__}})
+        fields = _daily_news_body_quality_fields(candidate.body)
+        narrative = '\n'.join(fields.get(k, '') for k in ('内容', '评价')).strip() or candidate.body
+        if _daily_news_has_unsupported_numeric_claim(candidate.title + '\n' + narrative, source):
+            raise CapabilityError('UNSUPPORTED_NUMERIC_CLAIM', 'Revised numbers must remain supported by the retained source')
+        review = _review(candidate, context)
+        blocking = [error for error in review['errors'] if error not in review.get('readiness_errors', [])]
+        if not review['passed'] and (blocking or not review['errors']):
+            return {'ok': False, 'status': 'failed', 'error_code': 'DRAFT_REVIEW_FAILED',
+                    'errors': blocking, 'unchanged': True}
+        save_revision(Revision(post_id=post.id, content={'before': post.model_dump(mode='json'),
+            'after': {k: getattr(candidate, k) for k in ('title', 'body')}, 'action_id': context['action_id']}))
+        candidate.updated_at = now_iso()
+        candidate.status = PostStatus.draft
+        candidate.platform.pop('quality_gate', None)
+        save_post(candidate)
+        return {'post_id': candidate.id, 'post_ids': [candidate.id], 'post': candidate.model_dump(mode='json'),
+                'review': review, 'revision_fingerprint': content_revision_fingerprint(candidate),
+                'review_invalidated': True, 'delivery_ready': False}
+
+
+def _reconcile_draft(post, context, dispatcher):
+    from src.storage.files import load_post, save_post
+    from src.storage.models import PostStatus, now_iso
+    from src.publish.concurrency import xhs_upload_slot
+    from src.publish.draft_delivery import content_revision_fingerprint
+    from src.publish.playwright_steps import _run_update_draft_sync_unlocked
+    if not os.environ.get('XHS_CHROME_USER_DATA_DIR'):
+        raise CapabilityError('PROFILE_NOT_CONFIGURED', 'Configure the dedicated profile before checking receipts')
+    version = content_revision_fingerprint(post)
+    with xhs_upload_slot():
+        post = load_post(post.id)
+        if content_revision_fingerprint(post) != version:
+            raise CapabilityError('DRAFT_VERSION_CHANGED', 'Draft changed before reconciliation')
+        def progress(detail):
+            try:
+                dispatcher.check('builtin:xhs.drafts.read', 'evidence')
+            except CapabilityError as exc:
+                raise _ActionStopped(exc.public()) from None
+            _progress(os.environ, type='progress', detail=detail)
+        dispatcher.check('builtin:xhs.drafts.read', 'evidence')
+        execution = _run_update_draft_sync_unlocked(post, dry_run=True, headless=True,
+            login_hold=0, wait_timeout_ms=60000, progress_callback=progress)
+        evidence = _readback_evidence(execution, post)
+        if evidence is None:
+            raise CapabilityError('DRAFT_RECEIPT_UNCERTAIN', 'Read-only verification found no exact positive receipt; do not upload again')
+        dispatcher.check('builtin:xhs.drafts.read', 'evidence')
+        current = load_post(post.id)
+        if content_revision_fingerprint(current) != version:
+            raise CapabilityError('DRAFT_VERSION_CHANGED', 'Draft changed during reconciliation')
+        current.status, current.uploaded, current.uploaded_at = PostStatus.saved_draft, True, now_iso()
+        current.updated_at = now_iso()
+        current.platform['xhs_draft'] = {'title': current.title, 'saved_at': current.updated_at,
+            'execution_id': execution.id, 'revision_fingerprint': version}
+        save_post(current)
+        return {'post_id': current.id, 'post_ids': [current.id], 'platform_receipt_confirmed': True,
+                'receipt': current.platform['xhs_draft'], 'revision_fingerprint': version,
+                'readback_evidence': evidence, 'platform_readonly': True}
 
 
 def _invoke(name, arguments, env, context, manager, dispatcher):
@@ -562,36 +1016,39 @@ def _invoke(name, arguments, env, context, manager, dispatcher):
     if name == 'list_materials':
         return _list_materials(arguments, context)
     if name == "generate_news":
-        return _retain(_generate_news(arguments, context, env), context)
+        return _retain(_generate_news(arguments, context, env), context, arguments["column"])
     if name == "generate_digest":
-        return _retain(_generate_digest(arguments, context, env, dispatcher), context)
+        return _retain(_generate_digest(arguments, context, env, dispatcher), context, arguments["column"])
     if name == "list_drafts":
-        rows = []
-        for identity in context.get("owned_post_ids", []):
-            try:
-                post = _owned_post({"post_id": identity}, context)
-            except FileNotFoundError:
-                continue
-            from src.publish.draft_delivery import has_current_draft_receipt
-            rows.append({"post_id": post.id, "title": post.title, "status": str(post.status),
-                "image_count": len(post.assets), "current_draft_receipt": has_current_draft_receipt(post, platform="xhs")})
-        return {"drafts": rows, "count": len(rows)}
+        from .dialogue_batch import draft_inventory
+        return draft_inventory(context.get("delivery_post_ids", context.get("owned_post_ids", [])), _now(context).date().isoformat(),
+                               include_history=arguments.get("include_history", False))
     post = _owned_post(arguments, context)
     if name == "inspect_draft":
-        return {"post_id": post.id, "post": post.model_dump(mode="json")}
+        from .dialogue_batch import post_batch_date
+        from src.publish.draft_delivery import content_revision_fingerprint
+        date = post_batch_date(post)
+        return {"post_id": post.id, "post": post.model_dump(mode="json"), "batch_date": date,
+                "belongs_to_current_batch": date == _now(context).date().isoformat(),
+                "revision_fingerprint": content_revision_fingerprint(post)}
     if name == "review_draft":
         return _review(post, context)
     if name == "create_image":
         return _create_image(post)
+    if name == 'revise_draft':
+        return _revise_draft(post, arguments, context, dispatcher)
+    if name == 'reconcile_draft':
+        return _reconcile_draft(post, context, dispatcher)
     return _save_draft(post, context, dispatcher)
 
 
 def execute(name, args, env, context) -> dict:
     env = {**os.environ, **env}
     directory = _private_directory(context["directory"])
-    directory.mkdir(parents=True, exist_ok=True)
     output = _ProgressOutput(env)
+    side_effect_state = "not_started"
     try:
+        directory.mkdir(parents=True, exist_ok=True)
         if name not in TOOL_CATALOG:
             raise CapabilityError("CAPABILITY_UNKNOWN", "Tool is not registered", resource_id=name)
         try:
@@ -614,13 +1071,43 @@ def execute(name, args, env, context) -> dict:
                     row["enabled"] = False
             identity = resource_id(name, args)
             dispatcher = _ActionDispatcher(store, {"run_id": context["action_id"], "tools": rows}, context, manager, name)
-            if name in {"generate_news", "generate_digest", "create_image"}:
+            if name in {"generate_news", "generate_digest", "create_image", "revise_draft"}:
                 from src.model_platforms.integration import freeze_run_environment
                 os.environ.update(freeze_run_environment(dict(os.environ), roles=("writer",)))
                 os.environ.update(LLM_RATE_LIMIT_MAX_RETRIES="0", LLM_TRANSIENT_RETRY_MAX="0",
                                   DAILY_NEWS_CANDIDATE_RETRY_LIMIT="0", ALLOW_PAID_LLM_FALLBACK="0",
                                   OPENCODEX_IMAGE_FALLBACK="none")
-            callback = lambda: _invoke(name, args, env, context, manager, dispatcher)
+            invoke_returned = False
+            before_post_bytes = None
+            before_post_names: set[str] | None = None
+            if name in {"create_image", "revise_draft"} and args.get("post_id"):
+                target_file = Path("data/posts") / str(args["post_id"]) / "post.json"
+                before_post_bytes = target_file.read_bytes() if target_file.is_file() else None
+            elif name in {"generate_news", "generate_digest"}:
+                posts_dir = Path("data/posts")
+                before_post_names = {p.name for p in posts_dir.iterdir()} if posts_dir.is_dir() else set()
+            def callback():
+                nonlocal side_effect_state, invoke_returned
+                side_effect_state = "read_only" if TOOL_CATALOG[name]["risk"] in {"readonly", "platform_read"} else "unknown"
+                try:
+                    out = _invoke(name, args, env, context, manager, dispatcher)
+                    invoke_returned = True
+                    return out
+                except BaseException:
+                    if name in {"create_image", "revise_draft"} and args.get("post_id"):
+                        target_file = Path("data/posts") / str(args["post_id"]) / "post.json"
+                        after_bytes = target_file.read_bytes() if target_file.is_file() else None
+                        if after_bytes == before_post_bytes:
+                            side_effect_state = "not_started"
+                    elif name in {"generate_news", "generate_digest"} and before_post_names is not None:
+                        posts_dir = Path("data/posts")
+                        after_names = {p.name for p in posts_dir.iterdir()} if posts_dir.is_dir() else set()
+                        if after_names == before_post_names:
+                            side_effect_state = "not_started"
+                    raise
+                finally:
+                    if name == "save_draft":
+                        side_effect_state = _save_side_effect_state(args, context)
             with dispatcher.bound():
                 if identity:
                     row = rows.get(identity)
@@ -631,27 +1118,61 @@ def execute(name, args, env, context) -> dict:
                 else:
                     payload = callback()
         result = {"ok": True, "status": "succeeded", **payload}
+        if name != "save_draft" and payload.get("platform_receipt_confirmed") is True:
+            side_effect_state = "write_confirmed"
+        if name in {"generate_news", "generate_digest", "create_image", "revise_draft"}:
+            result['platform_write_attempted'] = False
+            if result.get('ok') is True and result.get('status') == 'succeeded':
+                side_effect_state = 'local_confirmed'
     except (Exception, _ActionStopped) as exc:
+        import traceback
+        diagnostic_path = None
+        try:
+            diagnostic = _redact(traceback.format_exc(), env)
+            (directory / 'error.log').write_text(diagnostic, encoding='utf-8')
+            diagnostic_path = str(directory / 'error.log')
+        except Exception:
+            pass
         domain_error = re.match(r"^([A-Z][A-Z0-9_]{3,}):\s*(.+)", str(exc), re.S)
         code = getattr(exc, "code", None) or (domain_error.group(1) if domain_error else "TOOL_EXECUTION_FAILED")
         from psycopg import Error as PostgresError
         if isinstance(exc, PostgresError):
             code = "POSTGRES_UNAVAILABLE"
-        missing = code.startswith(("CAPABILITY_", "SKILL_", "MCP_", "MODEL_", "CREDENTIAL_", "BILLING_", "PROFILE_", "POSTGRES_", "KNOWLEDGE_")) or code in {
-            "RATE_LIMITED", "REQUEST_BUDGET_EXHAUSTED", "GLOBAL_MAP_DISABLED", "WM_NOT_READY",
-            "WOOL_PERSONA_NOT_CONFIGURED", "WOOL_IMAGE_RESOURCE_MISSING"}
-        uncertain = "UNCERTAIN" in code or name == "save_draft" and (isinstance(exc, _ActionStopped) or code == "TOOL_EXECUTION_FAILED")
+        policy_error = _image_policy_error(exc) if name == "create_image" else None
+        if policy_error:
+            code = "IMAGE_POLICY_REJECTED"
+        transient_codes = {"MODEL_TIMEOUT", "MODEL_QUEUE_TIMEOUT", "CONNECTION_FAILED",
+                           "RATE_LIMITED", "POSTGRES_UNAVAILABLE", "RESOURCE_MEMORY_WAIT_TIMEOUT"}
+        is_transient = (not policy_error and code not in {"IMAGE_POLICY_REJECTED", "OUTPUT_REFUSED"}
+                        and (bool(getattr(exc, "retryable", False)) or code in transient_codes))
+        missing = (not is_transient) and (
+            code.startswith(("CAPABILITY_", "SKILL_", "MCP_", "CREDENTIAL_", "BILLING_",
+                             "PROFILE_", "KNOWLEDGE_", "SNAPSHOT_", "CCSWITCH_AUTH_"))
+            or code in {"MODEL_NOT_CONFIGURED", "ADAPTER_UNSUPPORTED", "REQUEST_BUDGET_EXHAUSTED",
+                        "GLOBAL_MAP_DISABLED", "WM_NOT_READY",
+                        "WOOL_PERSONA_NOT_CONFIGURED", "WOOL_IMAGE_RESOURCE_MISSING"}
+        )
+        if name == "save_draft" and "UNCERTAIN" in code:
+            side_effect_state = "unknown"
+        uncertain = "UNCERTAIN" in code or name == "save_draft" and side_effect_state == "unknown"
         error = exc.error if isinstance(exc, _ActionStopped) else exc.public() if isinstance(exc, (CapabilityError, PlatformError)) else {
             "code": code, "message": domain_error.group(2)[:2000] if domain_error else
-            "Action failed; inspect the retained action progress. No automatic replay.", "exception_type": type(exc).__name__}
+            str(exc)[:2000] or type(exc).__name__, "exception_type": type(exc).__name__}
+        if policy_error:
+            error = {**error, **policy_error, "code": code}
+        retryable = bool(is_transient and not uncertain and side_effect_state in {"not_started", "read_only"})
         result = {"ok": False, "status": "uncertain" if uncertain else "missing_capability" if missing else "failed",
-                  "error": error, "error_code": code, "retryable": False}
+                  "error": error, "error_code": code, "retryable": retryable}
+        if diagnostic_path:
+            result["diagnostic"] = diagnostic_path
         if missing:
             result["missing_capability"] = error
-    output.flush()
-    result = _redact({"tool": name, "action_id": context["action_id"], **result}, env)
-    atomic_json(directory / "result.json", result)
-    _progress(env, type="tool", name=name, status=result["status"], action_id=context["action_id"])
+    result = _persist_result(result, name, context, env, directory, side_effect_state)
+    try:
+        output.flush()
+        _progress(env, type="tool", name=name, status=result["status"], action_id=context["action_id"])
+    except (OSError, ValueError):
+        pass
     return result
 
 

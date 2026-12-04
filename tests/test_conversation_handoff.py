@@ -36,7 +36,8 @@ def test_manifest_counts_retained_work_without_replaying_delivered():
     assert len(manifest['jobs'][0]['retained']) == 2
     assert all(row['needs_review'] for row in manifest['jobs'][0]['retained'])
     initial = import_revision(manifest, 'new-thread')
-    assert initial['job_states']['0']['post_ids'] == ['keep-0', 'keep-1']
+    assert sorted(initial['job_states']['0']['post_ids']) == ['keep-0', 'keep-1']
+    assert initial['job_states']['0']['post_ids'] == [row['post_id'] for row in manifest['jobs'][0]['retained']]
     assert not initial['job_states']['0']['reviewed_post_ids']
 
 

@@ -217,3 +217,26 @@ def test_actual_vlm_rejection_persists_failed_diagnostics_and_revision(monkeypat
     revision = json.loads(next((directory / "revisions").glob("*.json")).read_text(encoding="utf-8"))
     assert stored["status"] == "failed" and stored["uploaded"] is False
     assert revision["content"]["quality_rejection"] == diagnostics
+
+
+def test_chinese_tech_copy_allows_multiple_product_names():
+    from src.workflow.create_post import _daily_news_body_has_bad_language, _has_english_phrase_leak
+    content = ('亚马逊云科技发布Amazon Ergo开源模型，采用MoE架构，支持开发者在自有硬件上运行。'
+               '现场公布DeepSWE和AutomationBench测试结果，模型权重通过Hugging Face提供，'
+               '并支持SGLang及vLLM部署，实际效果需要结合具体任务评估。')
+    assert not _has_english_phrase_leak(content)
+    assert not _daily_news_body_has_bad_language('内容：\n' + content)
+    assert _has_english_phrase_leak('公司公布消息。This model is available for local deployment.')
+    assert _has_english_phrase_leak('介绍：framework、runtime、deployment、performance、integration。')
+
+
+@pytest.mark.parametrize('title', ['12306购票新增拒选静音车厢选项', '科研项目获得国际奖项', '部门公布审批事项'])
+def test_complete_title_nouns_are_not_truncated(title):
+    assert not w._daily_news_title_has_incomplete_tail(title)
+    assert w._normalize_daily_news_title(title) == title
+    assert not w._is_generic_daily_news_title(w._normalize_daily_news_title(title))
+
+
+@pytest.mark.parametrize('title', ['财政专项补助新增3项', '防汛工作启动响', '铁路规划新增5'])
+def test_incomplete_title_fragments_still_rejected(title):
+    assert w._daily_news_title_has_incomplete_tail(title)

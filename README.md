@@ -84,6 +84,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup_dialogue.ps1
 3. 在“对话任务”输入需求，根据对话里的工具申请授权；也可以进入“人工计划”编辑或校准计划，再点击“确认并执行”。
 4. 默认对话显示模型回复、工具结果和阻塞原因；人工计划保留原运行记录。两种入口均可在草稿审查查看稿件，保存草稿与公开发布不同。
 
+若 Windows 拒绝绑定默认端口（例如 8786 落在系统保留端口段），可在 PowerShell 指定其他未占用端口启动，无需修改系统网络设置：
+
+```powershell
+$env:REDBOOK_AGENT_PORT = '18786'
+& 'E:\AI\codex\redbook_agent\Start-Agent.cmd'
+```
+
+此时访问 `http://127.0.0.1:18786/#chat`；前后端和本机请求校验使用同一端口配置。
+
 ```text
 ┌ 连接与模型：选择角色、确认专用 profile 登录
 └→ 对话输入 → 模型选择工具 → 读取工具结果 → 继续 / 询问用户

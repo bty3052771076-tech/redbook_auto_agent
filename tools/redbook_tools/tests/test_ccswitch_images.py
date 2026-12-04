@@ -92,6 +92,43 @@ def test_subscription_state_is_read_only_and_uses_live_not_stored_oauth(configur
     assert all(p.read_bytes() == raw for p, raw in before.items())
 
 
+def test_official_card_can_follow_existing_codex_login(configured):
+    database, codex, settings, _ = configured
+    settings.pop('auth')
+    update_provider(database, settings)
+    assert relay._subscription_state().headers['Authorization'] == 'Bearer live-oauth-token'
+    (codex / 'auth.json').write_text(json.dumps({'auth_mode': 'apikey', 'OPENAI_API_KEY': 'dummy'}))
+    with pytest.raises(relay.CCSwitchImageError, match='EXISTING_LOGIN_REQUIRED'):
+        relay._subscription_state()
+
+
+def test_modern_direct_route_does_not_require_codex_client_takeover(configured):
+    database, _, _, _ = configured
+    (database.parent / 'live-state.json').write_text(json.dumps({'version': 1, 'apps': {'codex': {'mode': 'direct'}}}))
+    (database.parent / 'settings.json').write_text(json.dumps({'currentProviderCodex': 'official'}))
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE proxy_config SET enabled=0')
+    assert relay._subscription_state().proof['paid_fallback'] is False
+
+
+def test_modern_proxy_route_overrides_old_current_flag(configured):
+    database, _, _, _ = configured
+    (database.parent / 'live-state.json').write_text(json.dumps({'version': 1, 'apps': {
+        'codex': {'mode': 'proxy', 'proxy_route': 'payg'}}}))
+    with sqlite3.connect(database) as db:
+        db.execute('INSERT INTO providers VALUES (?,?,?,?,0)', ('payg', 'codex', 'custom', '{}'))
+    with pytest.raises(relay.CCSwitchImageError, match='SUBSCRIPTION_ROUTE_REQUIRED'):
+        relay._subscription_state()
+
+
+@pytest.mark.parametrize('mode', [{'mode': 'unknown'}, {'mode': 'proxy'}, {'mode': 'direct', 'pending': {'op': 'switch'}}])
+def test_modern_ambiguous_route_is_blocked(configured, mode):
+    database = configured[0]
+    (database.parent / 'live-state.json').write_text(json.dumps({'version': 1, 'apps': {'codex': mode}}))
+    with pytest.raises(relay.CCSwitchImageError, match='ROUTE_UNVERIFIED'):
+        relay._subscription_state()
+
+
 @pytest.mark.parametrize("change", [
     {"auth": {"auth_mode": "apikey", "OPENAI_API_KEY": "dummy"}},
     {"config": 'model_provider="custom"'},

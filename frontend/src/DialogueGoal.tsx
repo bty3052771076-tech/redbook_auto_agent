@@ -7,6 +7,8 @@ type GoalStage = keyof typeof stageLabels;
 type GoalFields = { objective: string; stage: GoalStage; target: number; max_turns: number };
 export type Goal = GoalFields & {
   id: string; state: keyof typeof stateLabels; reason: string; turns: number; counts: Record<Exclude<GoalStage, "manual">, number>;
+  accounting_version?: number;
+  slots?: Record<string, { post_id?: string; version: number; history?: { post_id: string }[] }>;
 };
 export type GoalCommand = { action: "set" | "edit" | "pause" | "resume" | "clear" | "complete"; expectedVersion?: number } & Partial<GoalFields>;
 

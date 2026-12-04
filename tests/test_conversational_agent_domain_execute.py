@@ -260,9 +260,24 @@ def test_execute_account_sync_uses_existing_analytics_and_real_pg_without_platfo
 
 def test_execute_list_drafts_only_exposes_owned_retained_posts(action):
     own = retained_post(action)
+    action.context['current_date'] = '2026-11-19'
+    own.created_at = '2026-11-19T01:00:00Z'
+    save_post(own, base=action.root / 'data')
+    old = Post(title='Historical fixture', body='Not a delivery for the current day.',
+               created_at='2026-11-17T04:00:00Z')
+    save_post(old, base=action.root / 'data')
+    action.context['owned_post_ids'].append(old.id)
     foreign = Post(title='Foreign fixture', body='Must not be discovered by this conversation.')
     save_post(foreign, base=action.root / 'data')
     result = action.execute('list_drafts', {})
     assert result['ok'] is True
     visible = json.dumps(result)
-    assert own.id in visible and foreign.id not in visible
+    assert own.id in visible and foreign.id not in visible and old.id not in visible
+    assert result['count'] == 1 and result['historical_count'] == 1
+    with_history = action.execute('list_drafts', {'include_history': True})
+    assert [row['post_id'] for row in with_history['drafts']] == [own.id]
+    assert [row['post_id'] for row in with_history['historical_drafts']] == [old.id]
+    assert foreign.id not in json.dumps(with_history)
+    inspected = action.execute('inspect_draft', {'post_id': old.id})
+    assert inspected['belongs_to_current_batch'] is False
+    assert inspected['batch_date'] == '2026-11-17'

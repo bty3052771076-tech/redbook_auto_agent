@@ -360,3 +360,37 @@ def test_blocked_request_explains_next_step_without_rerunning(browser, tool, rea
         assert not scenario.decisions and not scenario.sent and not errors
     finally:
         context.close()
+
+
+@pytest.mark.parametrize('width', [1366, 390], ids=['desktop', 'mobile'])
+@pytest.mark.parametrize('reconfigure', [False, True], ids=['same-connection', 'new-defaults'])
+def test_model_recovery_card_preserves_explicit_choice(browser, tmp_path, width, reconfigure):
+    scenario = AssistantScenario()
+    scenario.snapshots[CID].update(state='waiting_input', requests=[{
+        'id': 'model-blocked', 'kind': 'configuration', 'tool': 'generate_digest', 'version': 2,
+        'arguments': {'column': 'ai_digest'}, 'reason': 'CREDENTIAL_UNAVAILABLE: fixture',
+        'allowed_decisions': ['configured', 'answer'], 'diagnostics': {
+            'title': '模型连接或凭据需要检查', 'can_reconfigure_model': True,
+            'completed_summary': '本会话已保留本地稿 10 篇，平台草稿回执已确认 9 篇。',
+            'affected_items': ['每日 AI 讯息写稿连接未就绪'],
+            'continuable_items': ['已有新闻稿仍可保存'],
+            'recommended_actions': ['修复原连接后重试，或明确选择当前模型用于剩余任务。'],
+        }}])
+    context, page, errors = open_assistant(browser, scenario, {'width': width, 'height': 900})
+    try:
+        card = page.get_by_label('申请：generate_digest')
+        expect(card.get_by_text('每日 AI 讯息写稿连接未就绪')).to_be_visible()
+        expect(card.get_by_text('已有新闻稿仍可保存')).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        label = '按当前模型重配剩余任务' if reconfigure else '凭据已就绪，重试原连接'
+        card.get_by_role('button', name=label, exact=True).scroll_into_view_if_needed()
+        page.screenshot(path=str(tmp_path / f'model-recovery-{width}-{reconfigure}.png'), full_page=True)
+        card.get_by_role('button', name=label, exact=True).click()
+        expect(card).to_have_count(0)
+        expected = {'decision': 'configured', 'version': 2}
+        if reconfigure:
+            expected['refresh_model_env'] = True
+        assert scenario.decisions == [(CID, expected)]
+        assert not scenario.sent and not errors
+    finally:
+        context.close()

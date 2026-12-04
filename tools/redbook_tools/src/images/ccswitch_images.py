@@ -68,26 +68,39 @@ def image_connection_status(env: dict | None = None) -> dict:
 def _subscription_state() -> SubscriptionRoute:
     base, home, codex_home = connection_settings()
     try:
+        mode_path = home / 'live-state.json'
+        mode = {}
+        if mode_path.exists():
+            state = json.loads(mode_path.read_text(encoding='utf-8-sig'))
+            mode = state.get('apps', {}).get('codex', {})
+            if state.get('version') != 1 or mode.get('mode') not in {'direct', 'proxy'} or mode.get('pending'):
+                raise CCSwitchImageError('CCSWITCH_SUBSCRIPTION_ROUTE_UNVERIFIED', '路由状态未知或正在切换')
+        settings_path = home / 'settings.json'
+        local = json.loads(settings_path.read_text(encoding='utf-8-sig')) if settings_path.exists() else {}
         with sqlite3.connect((home / "cc-switch.db").resolve().as_uri() + "?mode=ro",
                              uri=True, timeout=2) as database:
             database.execute("PRAGMA query_only=ON")
+            # New CC Switch separates the device's proxy route from the direct-provider pointer.
+            selected = mode.get('proxy_route') if mode.get('mode') == 'proxy' else local.get('currentProviderCodex')
             providers = database.execute(
-                "SELECT id,category,settings_config FROM providers WHERE app_type='codex' AND is_current=1"
+                "SELECT id,category,settings_config FROM providers WHERE app_type='codex' AND "
+                + ('id=?' if selected else 'is_current=1'), (selected,) if selected else ()
             ).fetchall()
             proxy = database.execute(
                 "SELECT enabled,auto_failover_enabled,listen_address,listen_port "
                 "FROM proxy_config WHERE app_type='codex'"
             ).fetchone()
-        if (len(providers) != 1 or not proxy or proxy[0] != 1 or proxy[1] != 0
+        if (len(providers) != 1 or not proxy or (not mode and proxy[0] != 1) or proxy[1] != 0
+                or (mode.get('mode') == 'proxy' and not selected)
                 or proxy[2] != "127.0.0.1" or proxy[3] != urlsplit(base).port):
             raise CCSwitchImageError("CCSWITCH_SUBSCRIPTION_ROUTE_UNVERIFIED",
-                                     "需要已启用的本机 Codex 路由，且自动故障转移关闭；程序不会代为修改")
+                                     "需要可核验的本机 Codex 官方路由，且自动故障转移关闭；程序不会代为修改")
         provider_id, category, raw = providers[0]
         settings = json.loads(raw)
         config = tomllib.loads(settings.get("config") or "")
         saved_auth = settings.get("auth") or {}
         if (category != "official" or saved_auth.get("OPENAI_API_KEY")
-                or saved_auth.get("auth_mode") != "chatgpt"
+                or saved_auth.get("auth_mode") not in {None, "chatgpt"}
                 or config.get("model_provider") not in {None, "openai"}
                 or config.get("model_providers") or config.get("experimental_bearer_token")
                 or any(settings.get(k) for k in ("base_url", "baseURL", "api_key", "apiKey"))):

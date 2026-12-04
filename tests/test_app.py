@@ -82,6 +82,21 @@ def test_api_session_and_browser_origin_guard():
         assert client.post("/api/conversations", json={"title": "blocked"}).status_code == 403
 
 
+def test_launcher_port_override_keeps_origin_guard(monkeypatch):
+    launcher = (Path(__file__).resolve().parents[1] / 'Start-Agent.cmd').read_text(encoding='utf-8')
+    assert 'if not defined REDBOOK_AGENT_PORT set "REDBOOK_AGENT_PORT=8786"' in launcher
+    assert '--port %REDBOOK_AGENT_PORT%' in launcher
+    monkeypatch.setenv('REDBOOK_AGENT_PORT', '18786')
+    with TestClient(app, base_url='http://127.0.0.1:18786') as client:
+        assert client.get('/').status_code == 200
+        assert client.get('/', headers={'Host': '127.0.0.1:8786'}).status_code == 403
+        assert client.post('/api/session', headers={
+            'X-Workbench': '1', 'Origin': 'http://127.0.0.1:8786'}).status_code == 403
+        assert client.post('/api/session', headers={
+            'X-Workbench': '1', 'Origin': 'http://127.0.0.1:18786'}).status_code == 200
+        assert client.get('/api/conversations').status_code == 200
+
+
 def test_conversation_plan_requires_explicit_confirmation():
     with TestClient(app, base_url=BASE) as client:
         client.post("/api/session", headers={"X-Workbench": "1"})

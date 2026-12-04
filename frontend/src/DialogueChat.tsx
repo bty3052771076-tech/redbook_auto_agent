@@ -6,6 +6,15 @@ import "./dialogue-chat.css";
 
 export type AssistantState = "idle" | "starting" | "running" | "stopping" | "paused" | "cancelled" | "waiting_approval" | "waiting_input" | "error";
 export type AssistantDecision = "approve_once" | "approve_session" | "deny" | "answer" | "configured";
+export interface RequestDiagnostics {
+  blocker_type?: string;
+  title?: string;
+  completed_summary?: string;
+  affected_items?: string[];
+  continuable_items?: string[];
+  recommended_actions?: string[];
+  can_reconfigure_model?: boolean;
+}
 export interface AssistantRequest {
   id: string;
   kind: string;
@@ -14,6 +23,7 @@ export interface AssistantRequest {
   reason: string;
   allowed_decisions: AssistantDecision[];
   version: number;
+  diagnostics?: RequestDiagnostics;
 }
 export interface AssistantSnapshot {
   engine: "langchain";
@@ -49,6 +59,7 @@ const toolLabels: Record<string, string> = {
   capabilities: "查看可用能力", list_capabilities: "查看可用能力", sync_account: "同步账号数据",
   news_search: "查找新闻材料", generate_news: "生成单篇稿件", generate_digest: "生成集合稿",
   list_materials: "读取保留材料", list_drafts: "查看已有草稿", controller: "主控模型",
+  inspect_delivery: "核对交付名额", replace_local_draft: "替换未交付稿", revise_draft: "修订本地稿", reconcile_draft: "核对平台回执",
   create_image: "生成稿件配图", inspect_draft: "查看稿件", review_draft: "审查稿件", save_draft: "保存平台草稿",
   knowledge_search: "检索知识库", list_skills: "查看已登记技能", read_skill: "读取技能", mcp_call: "调用已登记工具",
 };
@@ -57,6 +68,7 @@ const eventLabels: Record<string, string> = {
   tool_error: "工具错误", error: "错误", waiting_approval: "等待授权", waiting_input: "等待补充",
   paused: "已暂停", cancelled: "执行已取消", starting: "正在启动", stopping: "正在停止", message: "消息", status: "状态更新",
   "tool/started": "工具开始", "tool/completed": "工具完成", "tool/progress": "工具进度",
+  "tool/rejected": "动作未派发", "delivery/replaced": "失败稿已转入历史", "delivery/migrated": "交付名额已恢复",
   "model/status": "模型状态", "agent/waiting": "等待你的确认", "agent/idle": "本轮结束",
   "host/stopping": "正在停止", "host/paused": "对话已暂停", "host/cancelled": "执行已取消",
   "host/recovered": "进度已恢复", "host/error": "执行受阻", "worker/progress": "执行进度",
@@ -210,7 +222,7 @@ function EventContent({ event }: { event: AssistantSnapshot["events"][number] })
     <RawDetails label="事件详情" value={event} /></>;
 }
 
-type DecisionBody = { decision: AssistantDecision; version: number; answer?: string; max_calls?: number };
+type DecisionBody = { decision: AssistantDecision; version: number; answer?: string; max_calls?: number; refresh_model_env?: boolean };
 
 function RequestCard({ request, subject, onDecision, onCapabilities, onModels }: {
   request: AssistantRequest;
@@ -227,9 +239,11 @@ function RequestCard({ request, subject, onDecision, onCapabilities, onModels }:
   const count = Number(maxCalls);
   const validCount = Number.isInteger(count) && count >= 1 && count <= 20;
   const args = request.arguments;
+  const diag = request.diagnostics;
   const columnNames: Record<string, string> = {daily_news: "每日新闻", daily_wow: "每日我去", ai_digest: "每日 AI 讯息", ai_wool: "AI 福利", global_map: "全球事件关注图"};
   const kindNames: Record<string, string> = {approval: "等待授权", question: "待回答", input: "待回答", error: "执行受阻", configuration: "待检查配置", capability: "需要能力"};
   const isApproval = allowed.has("approve_once") || allowed.has("approve_session");
+  const canReconfigureModel = !isApproval && Boolean(diag?.can_reconfigure_model);
   const incomplete = !isApproval && request.tool === "controller" && /\bOUTPUT_INCOMPLETE\b/.test(request.reason);
   const unknownTool = !isApproval && /\bCAPABILITY_UNKNOWN\b/.test(request.reason);
   const resource = unknownTool && (typeof args.resource_id === "string" ? args.resource_id :
@@ -241,7 +255,8 @@ function RequestCard({ request, subject, onDecision, onCapabilities, onModels }:
     create_image: "调用生图模型，更新这篇稿件的配图。", save_draft: "写入专用账号的草稿箱，不公开发布。",
     sync_account: "读取专用账号的已发布数据，更新本地分析。"
   };
-  async function decide(decision: AssistantDecision) {
+  const cardTitle = (!isApproval && diag?.title) ? diag.title : (toolLabels[request.tool] || request.tool || "需要确认处理方式");
+  async function decide(decision: AssistantDecision, refreshModelEnv = false) {
     if (pendingRef.current || !allowed.has(decision) || (decision === "answer" && !answer.trim())
       || (decision === "approve_session" && !validCount)) return;
     pendingRef.current = true; setPending(true);
@@ -249,21 +264,35 @@ function RequestCard({ request, subject, onDecision, onCapabilities, onModels }:
       await onDecision(request, { decision, version: request.version,
         ...(decision === "answer" ? { answer: answer.trim() } : {}),
         ...(decision === "approve_session" ? { max_calls: count } : {}),
+        ...(decision === "configured" && refreshModelEnv ? { refresh_model_env: true } : {}),
       });
     } finally { pendingRef.current = false; setPending(false); }
   }
   return <section className="dialogue-request" tabIndex={-1} aria-label={`申请：${request.tool || request.kind}`}>
-    <header><ShieldCheck size={18} /><h3>{toolLabels[request.tool] || request.tool || "需要补充信息"}</h3><span>{kindNames[request.kind] || "待处理"}</span></header>
-    {isApproval && <div className="dialogue-subject">
+    <header><ShieldCheck size={18} /><h3>{cardTitle}</h3><span>{kindNames[request.kind] || "待处理"}</span></header>
+    {(isApproval || Boolean(subject || args.column || args.post_id || args.material_id)) && <div className="dialogue-subject">
       {typeof args.column === "string" && <small>{columnNames[args.column] || args.column}</small>}
       <strong>{subject || (typeof args.material_id === "string" ? `材料 ${args.material_id}` : typeof args.post_id === "string" ? `稿件 ${args.post_id}` : "")}</strong>
     </div>}
     <p>{help || (isApproval && effects[request.tool] ? effects[request.tool] : request.reason || "等待你确认下一步。")}</p>
+    {!isApproval && diag?.completed_summary && <p className="dialogue-result-summary">{diag.completed_summary}</p>}
+    {!isApproval && !!diag?.affected_items?.length && <div className="dialogue-blocker-list">
+      <small>受阻范围：</small>
+      <ul className="dialogue-result-errors">{diag.affected_items.map(item => <li key={item}>{item}</li>)}</ul>
+    </div>}
+    {!isApproval && !!diag?.continuable_items?.length && <div className="dialogue-blocker-list">
+      <small>仍可推进内容：</small>
+      <ul className="dialogue-result-titles">{diag.continuable_items.map(item => <li key={item}>{item}</li>)}</ul>
+    </div>}
+    {!isApproval && !!diag?.recommended_actions?.length && <div className="dialogue-blocker-list">
+      <small>建议处理方式：</small>
+      <ul className="dialogue-result-titles">{diag.recommended_actions.map(item => <li key={item}>{item}</li>)}</ul>
+    </div>}
     {resource && <p>请求的能力：<code>{resource}</code></p>}
     {help && <RawDetails label="技术原因" value={request.reason} />}
     {isApproval && effects[request.tool] && request.reason && <details><summary>申请原因</summary><p>{request.reason}</p></details>}
-    <details><summary>参数与操作范围</summary><pre>{display(request.arguments)}</pre></details>
-    {allowed.has("answer") && <label className="dialogue-answer">补充信息<textarea rows={3} value={answer}
+    {Object.keys(args).length > 0 && <details><summary>参数与操作范围</summary><pre>{display(request.arguments)}</pre></details>}
+    {allowed.has("answer") && <label className="dialogue-answer">补充处理意见或要求<textarea rows={3} value={answer}
       onChange={event => setAnswer(event.target.value)} disabled={pending} /></label>}
     {allowed.has("approve_session") && <label className="dialogue-limit">本会话最多调用
       <input aria-label="本会话最多调用次数" type="number" min={1} max={20} step={1} value={maxCalls}
@@ -273,7 +302,11 @@ function RequestCard({ request, subject, onDecision, onCapabilities, onModels }:
       {allowed.has("approve_session") && <button className="quiet-button" disabled={pending || !validCount} onClick={() => void decide("approve_session")}><ShieldCheck size={16} />授权本会话 {validCount ? count : ""} 次</button>}
       {allowed.has("deny") && <button className="quiet-button dialogue-danger" disabled={pending} onClick={() => void decide("deny")}><X size={16} />拒绝（0 次执行）</button>}
       {allowed.has("answer") && <button className="primary-button" disabled={pending || !answer.trim()} onClick={() => void decide("answer")}><Send size={16} />提交回答</button>}
-      {allowed.has("configured") && <button className="quiet-button" disabled={pending} onClick={() => void decide("configured")}><RefreshCw size={16} />{incomplete ? "已检查模型，继续执行" : "已配置，重新检查"}</button>}
+      {allowed.has("configured") && !canReconfigureModel && <button className="quiet-button" disabled={pending} onClick={() => void decide("configured", false)}><RefreshCw size={16} />{incomplete ? "已检查模型，继续执行" : "已配置，重新检查"}</button>}
+      {allowed.has("configured") && canReconfigureModel && <>
+        <button className="quiet-button" disabled={pending} onClick={() => void decide("configured", false)}><RefreshCw size={16} />凭据已就绪，重试原连接</button>
+        <button className="quiet-button" disabled={pending} onClick={() => void decide("configured", true)}><Settings2 size={16} />按当前模型重配剩余任务</button>
+      </>}
       {pending && <LoaderCircle size={16} className="spin" aria-label="正在提交决定" />}
     </div>
     {!isApproval && <div className="dialogue-links"><button className="text-button" onClick={onCapabilities}><Puzzle size={15} />能力中心</button>
@@ -476,6 +509,7 @@ export function DialogueChat({ conversation, onCreated, onChanged, onCapabilitie
     : lastEvent?.kind === "model/status" && lastEvent.payload.status === "started"
       ? lastEvent.payload.purpose === "compaction" ? "正在压缩对话" : "主控模型处理中" : "" : "";
   const pendingCount = snapshot?.requests.length ?? 0;
+  const replacedCount = Object.values(snapshot?.goal?.slots ?? {}).reduce((count, slot) => count + (slot.history?.length ?? 0), 0);
 
   return <section className="dialogue-chat" aria-label="模型对话">
     <DialogueGoal goal={snapshot?.goal} version={snapshot?.goal_version ?? 0}
@@ -498,6 +532,7 @@ export function DialogueChat({ conversation, onCreated, onChanged, onCapabilitie
       <span>本对话累计</span>
       <span><FileText size={15} />本地生成 <b>{generated.size}</b></span>
       <span><FileCheck2 size={15} />平台已确认 <b>{saved.size}</b></span>
+      {replacedCount > 0 && <span>已替换 <b>{replacedCount}</b> · 原稿保留在本地</span>}
       {roundStart && <span className="dialogue-round">本轮 · 本地 <b>{round.generated.size}</b> · 平台确认 <b>{round.saved.size}</b></span>}
       {pendingCount > 0 && <button type="button" onClick={showRequests}><ArrowDown size={14} />处理 {pendingCount} 项请求</button>}
     </div>}

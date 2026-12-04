@@ -59,7 +59,7 @@ def encode(snapshot, messages, max_tokens, tools=None):
         if tools:
             body['tools'] = [{'type': 'function', 'function': t} for t in tools]
         path = 'chat/completions'
-    elif adapter == 'openai_responses':
+    elif adapter in {'openai_responses', 'ccswitch_responses'}:
         inputs = []
         for message in messages:
             if message['role'] == 'tool':
@@ -74,6 +74,13 @@ def encode(snapshot, messages, max_tokens, tools=None):
             body['reasoning'] = {'effort': body.pop('reasoning_effort')}
         if tools:
             body['tools'] = [{'type': 'function', **t} for t in tools]
+        if adapter == 'ccswitch_responses':
+            # Codex subscription uses streaming Responses, not the paid API contract.
+            body['instructions'] = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+            body['input'] = [item for item in inputs if item.get('role') != 'system']
+            body['stream'] = True
+            for key in ('max_output_tokens', 'temperature', 'top_p'):
+                body.pop(key, None)
         path = 'responses'
     elif adapter == 'anthropic_messages':
         if reasoning:
@@ -111,7 +118,7 @@ def decode(adapter, data, elapsed):
             text = content if isinstance(content, str) else ''.join(p.get('text', '') for p in content if p.get('type') == 'text')
             calls = [tool_call(t['id'], t['function']['name'], t['function']['arguments']) for t in message.get('tool_calls', [])]
             valid = {'stop', 'tool_calls'}
-        elif adapter == 'openai_responses':
+        elif adapter in {'openai_responses', 'ccswitch_responses'}:
             reason = data['status']
             for item in data.get('output', []):
                 if item.get('type') == 'message':
@@ -162,6 +169,10 @@ class RuntimeClient:
     def _request(self, connection, path, method='POST', body=None, query=None, *, timeout=60, byte_budget=None):
         from src.agent.capabilities.dispatcher import request_timeout
         timeout = request_timeout(timeout)
+        if connection['adapter'] == 'ccswitch_responses':
+            from .ccswitch import request
+            return request(connection, path, method=method, body=body, query=query,
+                           timeout=timeout, byte_budget=byte_budget, transport=self.transport)
         base = connection['base_url']
         path = relative_path(path)
         secret = '' if connection['auth_mode'] == 'none' else self.store.secrets.read(connection['credential_ref'])
@@ -210,7 +221,7 @@ class RuntimeClient:
                 raise
             raise PlatformError('OUTPUT_INVALID', '接口没有返回合法 JSON') from None
 
-    def call(self, snapshot, messages, *, max_tokens=4096, tools=None):
+    def call(self, snapshot, messages, *, max_tokens=4096, tools=None, timeout=60):
         path, body = encode(snapshot, messages, max_tokens, tools)
         group = hashlib.sha256(snapshot['rate_limit_group'].encode()).hexdigest()
         limits = [c['concurrency'] for c in self.store.state()['connections']
@@ -235,7 +246,7 @@ class RuntimeClient:
             with stack:
                 self.store.consume(snapshot)
                 start = time.monotonic()
-                data = self._request(snapshot, path, body=body)
+                data = self._request(snapshot, path, body=body, timeout=timeout)
                 return decode(snapshot['adapter'], data, time.monotonic() - start)
 
     def catalog(self, connection):
@@ -253,11 +264,12 @@ class RuntimeClient:
                 if ids and exc.code in {'MODEL_TIMEOUT', 'RESPONSE_TOO_LARGE'}:
                     return {'ids': ids, 'complete': False}
                 raise
-            entries = data.get('data')
+            subscription = connection['adapter'] == 'ccswitch_responses'
+            entries = data.get('models') if subscription else data.get('data')
             if not isinstance(entries, list):
                 raise PlatformError('CATALOG_INVALID', '目录不符合此协议，可手动添加模型')
             for row in entries:
-                identity = row.get('id') if isinstance(row, dict) else None
+                identity = row.get('slug') if subscription and isinstance(row, dict) else row.get('id') if isinstance(row, dict) else None
                 if isinstance(identity, str) and identity and len(identity) <= 512 and not any(ord(c) < 33 for c in identity) and identity not in ids:
                     ids.append(identity)
                 if len(ids) >= 2000:
