@@ -21,6 +21,7 @@ def replay(mode: str, *, count: int=10):
            "交通部门表示，换乘站将同步研究末班车衔接，运营公司需要根据客流调整车辆调度。"
            "乘客协会要求补充站点照明和候车安全措施，工会代表则提出司机轮班安排需要协商。"
            "财政部门解释，资金来源将使用既有交通专项预算，议会委员会将在审查报告中公开实施进展。")
+    comment="夜间多开公交能减轻晚班乘客的出行负担，交通部门应在确定班次时一并安排末班车衔接、站点照明和司机轮班。"
     calls={"writer":0,"patch":0,"response_chars":0}
     results=[]
     def network_denied(*a,**kw):
@@ -33,18 +34,19 @@ def replay(mode: str, *, count: int=10):
         for index in range(count):
             item=NewsItem(title="市政府公布夜间公交计划",url=f"https://fixture.invalid/{index}",description=facts,
                 content=facts*3,seendate="2026-10-10 08:00:00",source="fixture",domain="fixture.invalid",language="zh")
-            body=f"内容：\n{facts}\n\n评价：\n夜间公交的便利不能以牺牲候车安全和司机休息为代价。\n\n日期：{w._format_news_seendate(item.seendate)}"
+            body=f"内容：\n{facts}\n\n评价：\n{comment}\n\n日期：{w._format_news_seendate(item.seendate)}"
             local_calls=[]
             def writer(*a,**kw):
                 calls["writer"]+=1
                 local_calls.append("writer")
-                value={"title":item.title,"body":body,"topics":[],
-                       "image_event":"bad" if index%3==0 and len(local_calls)==1 else "accepted"}
+                first_rejected = index%3==0 and len(local_calls)==1
+                value={"title":item.title,"body":body.replace(comment,comment*3) if first_rejected else body,
+                       "topics":[],"image_event":"accepted"}
                 calls["response_chars"]+=len(json.dumps(value,ensure_ascii=False))
                 return value
             def repair(*a,**kw):
                 calls["patch"]+=1
-                value={"image_event":"accepted"}
+                value={"comment":comment}
                 calls["response_chars"]+=len(json.dumps(value,ensure_ascii=False))
                 return value
             with patch.object(w,"generate_draft",writer),patch.object(w,"generate_json",repair),w.ModelWorkQueues(llm_workers=1,image_workers=1) as queues:

@@ -1,10 +1,13 @@
 import importlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 import pytest
 
-from src.news.daily_news import NewsItem
+from src.news.daily_news import NewsItem, _cjk_story_event_signature
+from src.storage.files import save_post
+from src.storage.models import Post, PostStatus
 
 
 create_post = importlib.import_module("src.workflow.create_post")
@@ -102,7 +105,6 @@ def test_fetch_preserves_replenishment_pool_without_increasing_goal(
 
     monkeypatch.setattr(create_post, "fetch_daily_news_candidates", fetch)
     monkeypatch.setattr(create_post, "_prefetch_daily_news_context", prepare)
-    monkeypatch.setattr(create_post, "list_posts", lambda: [])
 
     selected, meta = create_post._fetch_daily_news_candidates_for_upload(
         "", count=count, lookback_days=1, exclude_story_keys=excluded,
@@ -132,3 +134,25 @@ def test_fetch_preserves_replenishment_pool_without_increasing_goal(
         assert completed.url not in {item.url for item in selected}
         assert excluded == {EXCLUDED_KEY}
     assert session.record_path.resolve().is_relative_to(tmp_path)
+
+
+def test_online_discovery_uses_current_delivered_history_for_signatures(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NEWS_MATERIALS_FILE", raising=False)
+    monkeypatch.setenv("NEWS_HISTORY_DEDUPE", "1")
+    discovery = Mock()
+    monkeypatch.setattr(create_post, "DailyNewsDiscovery", discovery)
+    delivered = NewsItem(title="北京市发放首批租房补贴", description="市住建委公布申领标准", url="https://one.invalid/a")
+    pending = NewsItem(title="成都市地铁开通新线路", description="首日起新增十个站点", url="https://two.invalid/b")
+    post = Post(title="已接收的稿件", status=PostStatus.saved_draft, platform={"news": {"picked": vars(delivered)}})
+    save_post(post)
+    save_post(Post(title="尚未上传", platform={"news": {"picked": vars(pending)}}))
+
+    for _ in range(2):
+        create_post._fetch_daily_news_candidates_for_upload("", count=1, lookback_days=1)
+        assert discovery.call_args.kwargs["history_signatures"] == [_cjk_story_event_signature(delivered)]
+
+    post.platform["news"]["picked"] = vars(pending)
+    save_post(post)
+    create_post._fetch_daily_news_candidates_for_upload("", count=1, lookback_days=1)
+    assert discovery.call_args.kwargs["history_signatures"] == [_cjk_story_event_signature(pending)]

@@ -7,7 +7,9 @@ import re
 import time
 import unicodedata
 import uuid
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
@@ -16,7 +18,7 @@ from playwright.sync_api import sync_playwright
 
 from src.storage.events import save_event
 from src.storage.files import evidence_dir, save_execution
-from src.storage.models import Execution, Post, PublishedMetric, StepResult
+from src.storage.models import Execution, Post, PublishedMetric, StepResult, now_iso
 from src.publish.concurrency import xhs_upload_slot
 from src.publish.draft_management import build_platform_snapshot, inspection_completeness
 from src.publish.platform_guard import detect_platform_risk
@@ -348,16 +350,12 @@ def _first_visible(locator):
 def _wait_for_any_locator(
     page, selectors: List[str], timeout_ms: int, *, state: str = "visible"
 ) -> str:
-    per = max(1000, timeout_ms // max(1, len(selectors)))
-    for sel in selectors:
-        try:
-            page.locator(sel).first.wait_for(state=state, timeout=per)
-            return sel
-        except PlaywrightTimeoutError:
-            continue
-    raise PlaywrightTimeoutError(
-        f"timeout waiting for any selector (state={state}): {selectors}"
-    )
+    if not selectors:
+        raise PlaywrightTimeoutError("no editor readiness selectors")
+    combined = f":is({', '.join(selectors)})" + (":visible" if state == "visible" else "")
+    page.locator(combined).first.wait_for(state=state, timeout=max(1, timeout_ms))
+    exists = (lambda sel: _locator_has_visible(page, sel)) if state == "visible" else (lambda sel: page.locator(sel).count() > 0)
+    return next((sel for sel in selectors if exists(sel)), combined)
 
 
 def _locator_has_visible(page, selector: str) -> bool:
@@ -947,7 +945,7 @@ def _trusted_type_value(target, value: str) -> bool:
     try:
         target.click(timeout=3000)
         target.press("Control+A")
-        delay_ms = int(os.getenv("XHS_TYPE_DELAY_MS") or 5)
+        delay_ms = int(os.getenv("XHS_TYPE_DELAY_MS") or 0)
         target.type(value, delay=max(0, delay_ms))
         _commit_input_value(target, value)
         target.press("Tab")
@@ -1112,6 +1110,18 @@ def _try_upload_with_input(page, assets: list[str]) -> tuple[bool, str]:
 
 
 def _maybe_select_cover(page) -> tuple[bool, str]:
+    if page.evaluate(
+        """() => {
+          const images = document.querySelectorAll('.img-preview-area .img-container img.preview');
+          const preview = document.querySelector('.publish-page-preview .swiper-slide-active img');
+          const source = images[0]?.currentSrc;
+          return images.length === 1 && images[0].naturalWidth > 0 && preview?.naturalWidth > 0 &&
+            !!source && source === preview.currentSrc && preview.getClientRects().length > 0 &&
+            getComputedStyle(preview).visibility === 'visible';
+        }"""
+    ):
+        return True, "default_cover=verified_single_image"
+
     opened = False
     for text in COVER_HINT_TEXTS:
         candidates = [
@@ -1689,19 +1699,9 @@ def _open_draft_list_and_check_saved(
     headless: bool,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> tuple[bool, bool]:
+    """Read the saved draft from a fresh drawer, independent of the save page."""
     opened = False
     exists = False
-    try:
-        opened = _open_draft_box(page)
-        if opened:
-            _open_image_draft_tab(page)
-            page.locator(DRAFT_ITEM_SELECTOR).first.wait_for(timeout=30000)
-            exists = _draft_item_exists(page, post.title)
-    except Exception:
-        exists = False
-    if exists:
-        return opened, exists
-
     try:
         _open_platform_draft_list(
             page,
@@ -1940,15 +1940,6 @@ def _draft_item_key(page) -> str:
     if not title and not saved_at:
         return ""
     return f"{title}|{saved_at}"
-
-
-def _wait_for_draft_cover(page, title: str, timeout_ms: int = 120000) -> bool:
-    deadline = time.time() + timeout_ms / 1000
-    while time.time() < deadline:
-        if _draft_item_has_cover(page, title):
-            return True
-        time.sleep(1)
-    return False
 
 
 def _delete_first_draft_item(page, *, title_contains: str = "") -> tuple[bool, str]:
@@ -2828,7 +2819,8 @@ def _open_draft_editor_for_post(page, post: Post) -> dict[str, str]:
     except Exception:
         pass
     try:
-        _wait_for_any_text(page, WAIT_TEXTS, 30000)
+        labels = page.get_by_text(re.compile("|".join(re.escape(text) for text in WAIT_TEXTS)))
+        labels.and_(page.locator(":visible")).first.wait_for(timeout=30000)
     except Exception:
         pass
     return item_data
@@ -3382,6 +3374,40 @@ def run_publish_drafts_sync(
         )
 
 
+def _launch_draft_context(chromium, profile_dir, channel, args, headless):
+    kwargs = {"headless": headless}
+    if channel:
+        kwargs["channel"] = channel
+    if args:
+        kwargs["args"] = args
+    return chromium.launch_persistent_context(str(profile_dir), **kwargs)
+
+
+@contextmanager
+def serial_xhs_draft_saver():
+    """Reuse the owned browser under one upload lock, never an external CDP session."""
+    if _resolve_cdp_url():
+        yield run_save_draft_sync
+        return
+    with xhs_upload_slot(), ExitStack() as lifetime:
+        context = None
+        identity = None
+
+        def borrow_context(profile_dir, channel, args, headless):
+            nonlocal context, identity
+            requested = (profile_dir.resolve(), channel, tuple(args), headless)
+            if identity is not None and identity != requested:
+                raise RuntimeError("XHS_RISK_BLOCKED: draft profile or browser settings changed during the batch")
+            if context is None:
+                chromium = lifetime.enter_context(sync_playwright()).chromium
+                context = _launch_draft_context(chromium, profile_dir, channel, args, headless)
+                lifetime.callback(context.close)
+                identity = requested
+            return context
+
+        yield partial(_run_save_draft_sync_unlocked, _context_provider=borrow_context)
+
+
 def _run_save_draft_sync_unlocked(
     post: Post,
     *,
@@ -3393,12 +3419,13 @@ def _run_save_draft_sync_unlocked(
     execution: Optional[Execution] = None,
     headless: Optional[bool] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
+    _context_provider: Callable | None = None,
 ) -> Execution:
     exec_rec = execution or Execution(post_id=post.id, result="pending")
     steps: List[StepResult] = []
 
     def _step(name: str, status: str, detail: str = ""):
-        steps.append(StepResult(name=name, status=status, detail=detail))
+        steps.append(StepResult(name=name, status=status, detail=detail, started_at=now_iso()))
         _emit_progress(progress_callback, name, status, detail)
 
     assets = [str(Path(p)) for p in (assets or []) if Path(p).is_file()]
@@ -3419,9 +3446,13 @@ def _run_save_draft_sync_unlocked(
             )
 
         _step("launch", "in_progress", f"{profile_dir} | headless={headless_value}")
-        with sync_playwright() as p:
-            cdp_url = _resolve_cdp_url()
-            if cdp_url:
+        with (nullcontext() if _context_provider else sync_playwright()) as p:
+            cdp_url = None if _context_provider else _resolve_cdp_url()
+            if _context_provider:
+                context = _context_provider(profile_dir, channel, args, headless_value)
+                should_close_context = False
+                steps[-1].detail += " | context=batch"
+            elif cdp_url:
                 # Attach to an existing Chrome instance (recommended when the profile is already open).
                 context = None
                 browser = p.chromium.connect_over_cdp(cdp_url)
@@ -3429,14 +3460,10 @@ def _run_save_draft_sync_unlocked(
                 should_close_context = False
                 steps[-1].detail = f"cdp={cdp_url}"
             else:
-                launch_kwargs = {"headless": headless_value}
-                if channel:
-                    launch_kwargs["channel"] = channel
-                if args:
-                    launch_kwargs["args"] = args
-                context = p.chromium.launch_persistent_context(str(profile_dir), **launch_kwargs)
+                context = _launch_draft_context(p.chromium, profile_dir, channel, args, headless_value)
             context.set_default_timeout(_context_default_timeout_ms(wait_timeout_ms))
             steps[-1].status = "success"
+            page = None
             try:
                 # In CDP mode, avoid hijacking an existing tab (e.g. ChatGPT page); open a new one.
                 page = context.new_page() if not should_close_context else (context.pages[0] if context.pages else context.new_page())
@@ -3645,11 +3672,9 @@ def _run_save_draft_sync_unlocked(
                 steps[-1].status = "success"
 
                 _step("verify_draft_saved", "in_progress", "")
-                ok = False
                 toast = ""
                 try:
                     toast = _wait_for_any_text(page, SAVE_OK_TEXTS, 20000)
-                    ok = True
                 except PlaywrightTimeoutError:
                     pass
                 after_count = before_count
@@ -3660,75 +3685,27 @@ def _run_save_draft_sync_unlocked(
                         and after_count is not None
                         and after_count > before_count
                     ):
-                        ok = True
                         break
                     time.sleep(1)
-                fallback_opened = False
-                fallback_exists = False
-                if not ok:
-                    fallback_opened, fallback_exists = _open_draft_list_and_check_saved(
-                        page,
-                        post,
-                        wait_timeout_ms=wait_timeout_ms,
-                        headless=headless_value,
-                        progress_callback=progress_callback,
-                    )
-                    ok = fallback_exists
                 steps[-1].detail = (
-                    f"toast={toast or 'none'} before={before_count} after={after_count} "
-                    f"fallback_opened={fallback_opened} fallback_exists={fallback_exists}"
+                    f"toast={toast or 'none'} before={before_count} after={after_count}"
                 )
-                if not ok:
-                    raise RuntimeError("draft save verification failed")
-                steps[-1].status = "success"
+                steps[-1].status = "success" if toast or (
+                    before_count is not None and after_count is not None and after_count > before_count
+                ) else "skipped"
 
-                _step("open_draft_box", "in_progress", "")
-                opened = _open_draft_box(page)
-                if not opened:
-                    # Saving can navigate to a creator-console settings route
-                    # where the drawer trigger is absent. Re-enter the known
-                    # image publish route before declaring delivery uncertain.
-                    try:
-                        _open_platform_draft_list(
-                            page,
-                            draft_type=post.type.value,
-                            login_hold=0,
-                            wait_timeout_ms=wait_timeout_ms,
-                            headless=headless_value,
-                            progress_callback=progress_callback,
-                        )
-                        opened = True
-                    except Exception:
-                        opened = False
-                steps[-1].detail = f"opened={opened}"
-                if not opened:
-                    raise RuntimeError("draft box not opened after save")
-                steps[-1].status = "success"
-
-                _step("open_draft_tab", "in_progress", "")
-                opened_tab = _open_image_draft_tab(page)
-                steps[-1].detail = f"opened={opened_tab}"
-                if not opened_tab:
-                    raise RuntimeError("image draft tab not opened after save")
-                steps[-1].status = "success"
-
-                _step("wait_for_draft_items", "in_progress", "")
-                try:
-                    page.locator(DRAFT_ITEM_SELECTOR).first.wait_for(timeout=30000)
-                    steps[-1].detail = "ready"
-                    steps[-1].status = "success"
-                except PlaywrightTimeoutError:
-                    raise RuntimeError("draft items not visible after save")
-
-                _step("wait_for_draft_cover", "in_progress", "")
-                cover_ready = False
-                try:
-                    cover_ready = _wait_for_draft_cover(page, post.title)
-                    steps[-1].detail = f"ready={cover_ready}"
-                    steps[-1].status = "success" if cover_ready else "skipped"
-                except Exception as exc:
-                    steps[-1].detail = f"error: {exc}"
-                    steps[-1].status = "skipped"
+                # Save can leave or close the current drawer during navigation.
+                # Refresh only the draft list; never issue a second save.
+                _step("open_draft_list_for_readback", "in_progress", "")
+                opened, found = _open_draft_list_and_check_saved(
+                    page,
+                    post,
+                    wait_timeout_ms=min(wait_timeout_ms, 30_000),
+                    headless=headless_value,
+                    progress_callback=progress_callback,
+                )
+                steps[-1].detail = f"opened={opened} unique_title_found={found}"
+                steps[-1].status = "success" if found else "failed"
 
                 _step("snapshot_draft_box", "in_progress", "")
                 try:
@@ -3751,7 +3728,7 @@ def _run_save_draft_sync_unlocked(
                     steps[-1].status = "skipped"
 
                 _step("verify_draft_box_item", "in_progress", "")
-                verified_title = _draft_item_exists(page, post.title)
+                verified_title = found and _draft_item_exists(page, post.title)
                 verified_cover = _draft_item_has_cover(page, post.title) if verified_title else False
                 steps[-1].detail = f"verified_title={verified_title} cover_ready={verified_cover}"
                 if not verified_title:
@@ -3786,6 +3763,8 @@ def _run_save_draft_sync_unlocked(
             finally:
                 if should_close_context:
                     context.close()
+                elif _context_provider is not None and page is not None:
+                    page.close()
     except Exception as exc:  # pragma: no cover
         exec_rec.result = "failed"
         message = _classify_write_failure(
@@ -3795,6 +3774,7 @@ def _run_save_draft_sync_unlocked(
         _emit_progress(progress_callback, "save_draft_chain", "failed", message)
     finally:
         exec_rec.steps = steps
+        exec_rec.ended_at = now_iso()
         save_execution(exec_rec)
 
     return exec_rec

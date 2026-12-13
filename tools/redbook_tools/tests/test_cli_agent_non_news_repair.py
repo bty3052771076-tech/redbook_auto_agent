@@ -6,6 +6,7 @@ from typer.testing import CliRunner
 
 from apps import cli
 from src.agent.editorial_agent import AgentJob
+from src.storage.files import save_post
 from src.storage.models import Post
 
 
@@ -314,14 +315,15 @@ def test_replacement_keeps_date_dedupe_and_score_failures(adapter, monkeypatch, 
     assert all(kw["require_vision"] and kw["reuse_vision_results"] for ids, kw in gate_calls)
 
 
-def test_real_quality_gate_still_checks_delivered_history(adapter, monkeypatch):
+def test_real_quality_gate_still_checks_delivered_history(adapter, monkeypatch, tmp_path):
     tools, ledger, context = adapter
     old, fresh = digest("old", official=False, expired=True), digest("fresh")
     history = fresh.model_copy(deep=True)
     history.id = "previously-uploaded"
     history.uploaded = True
     monkeypatch.setenv("AI_DIGEST_HISTORY_SKIP_TODAY", "0")
-    monkeypatch.setattr(cli, "iter_posts", lambda: iter([history, old]))
+    save_post(history, base=tmp_path)
+    monkeypatch.setattr(cli, "delivered_post_history", lambda read=cli.delivered_post_history: read(tmp_path))
     monkeypatch.setattr(cli, "configured_vision_review_model", lambda: False)
     monkeypatch.setattr(cli, "create_daily_ai_digest_posts", lambda **kw: [fresh])
     result = tools.review(AgentJob("daily_ai_digest", "AI"), [old], context)

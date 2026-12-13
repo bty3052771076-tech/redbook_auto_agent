@@ -6,6 +6,35 @@ import pytest
 from src.news.daily_news import _hotnews_request_json
 
 
+def test_rss_retries_and_article_failure_stays_local(monkeypatch):
+    from src.news.daily_news import _rss_fetch_articles
+    from src.workflow.create_post import _fetch_original_news_excerpt
+
+    client = httpx.Client
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        if len(calls) == 2:
+            return httpx.Response(200, content=b'<rss><channel><item><title>Event</title>'
+                                  b'<link>https://publisher.invalid/a</link></item></channel></rss>')
+        raise httpx.ConnectTimeout("timeout")
+
+    def make_client(**kwargs):
+        assert kwargs['trust_env'] and kwargs['verify'] and kwargs['timeout'] == 2
+        return client(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", make_client)
+    monkeypatch.setenv('NEWS_RSS_REQUEST_DELAY_S', '0')
+    monkeypatch.setenv('NEWS_RSS_RETRY_DELAY_S', '0')
+    rows = _rss_fetch_articles(feed_url='https://publisher.invalid/rss', source_name='fixture',
+                               fallback_language='en', max_records=2, timeout_s=2)
+    assert rows[0].title == 'Event'
+    with pytest.raises(OSError, match='ConnectTimeout'):
+        _fetch_original_news_excerpt(rows[0].url, timeout_s=2)
+    assert calls == ['/rss', '/rss', '/a']
+
+
 @pytest.mark.parametrize("status,body,expected", [
     (200, '{"status":200,"data":[{"title":"AI update"}]}', None),
     (503, '{}', "HotNews HTTP error 503"),

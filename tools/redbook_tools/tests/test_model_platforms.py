@@ -37,6 +37,22 @@ def test_unverified_model_cannot_be_used_or_claim_free(tmp_path, monkeypatch):
     assert conn['billing'] == 'unknown'
 
 
+def test_verified_roles_do_not_expire_by_age(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store, _, model = configured(tmp_path, monkeypatch)
+    _, _, Client = platform_module()
+    client = Client(store, transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+        'choices': [{'message': {'content': '{"ok":true}'}, 'finish_reason': 'stop'}]})))
+    then = time.time() - 2 * 86400
+    with monkeypatch.context() as clock:
+        clock.setattr('src.model_platforms.store.time', SimpleNamespace(time=lambda: then))
+        store.check(model['model_ref'], 'structured', client)
+
+    for role in ('agent', 'writer'):
+        assert store.resolve(role, model['model_ref'])['model_ref'] == model['model_ref']
+
+
 @pytest.mark.parametrize('adapter, response, expected_path', [
     ('openai_chat', {'choices': [{'message': {'content': 'OK', 'reasoning_content': 'secret thought'}, 'finish_reason': 'stop'}]}, '/v1/chat/completions'),
     ('openai_responses', {'status': 'completed', 'output': [{'type': 'reasoning', 'summary': []}, {'type': 'message', 'content': [{'type': 'output_text', 'text': 'OK'}]}]}, '/v1/responses'),

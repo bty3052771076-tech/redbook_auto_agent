@@ -63,6 +63,12 @@ class NewsStageRuntime:
     def __init__(self, context: StageContext, store: NewsStageStore, telemetry: RunContext | None = None):
         self.context, self.store, self.telemetry = context, store, telemetry
 
+    def bind_queues(self, queues):
+        from .model_capacity import ModelCapacityStore
+        queues.pipeline_version = self.context.pipeline_version
+        queues.stage_runtime = self
+        queues.capacity = ModelCapacityStore(self.store.store)
+
     def for_candidate(self, identity: str):
         return NewsStageRuntime(replace(self.context, candidate_id=identity), self.store, self.telemetry)
 

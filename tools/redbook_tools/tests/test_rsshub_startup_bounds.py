@@ -4,13 +4,18 @@ from threading import Thread
 from types import SimpleNamespace
 
 from src.ai_digest import rsshub_local as local
+from src.integrations import local_process
 
 
 def entrypoint(tmp_path, monkeypatch):
     (tmp_path / "dist").mkdir()
     (tmp_path / "dist/index.mjs").write_text("// offline fixture", encoding="utf-8")
     monkeypatch.setattr(local, "RSSHUB_DIR", tmp_path)
+    monkeypatch.setattr(local, "_lease", None)
     monkeypatch.setenv("REDBOOK_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.setattr(local_process, "coordination_root", lambda: tmp_path)
+    monkeypatch.setattr(local_process, "process_identity", lambda pid: str(pid))
+    monkeypatch.setattr(local_process, "process_image", lambda pid: "node")
 
 
 def test_health_probe_uses_healthz_and_never_uses_proxy(monkeypatch):
@@ -45,7 +50,7 @@ def test_health_probe_uses_healthz_and_never_uses_proxy(monkeypatch):
 def test_occupied_unhealthy_port_does_not_spawn_another_server(tmp_path, monkeypatch):
     entrypoint(tmp_path, monkeypatch)
     monkeypatch.setattr(local, "rsshub_alive", lambda **kw: False)
-    monkeypatch.setattr(local.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("duplicate server")))
+    monkeypatch.setattr(local_process.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("duplicate server")))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -57,9 +62,10 @@ def test_failed_child_exits_without_thirty_health_poll_rounds(tmp_path, monkeypa
     entrypoint(tmp_path, monkeypatch)
     monkeypatch.setattr(local, "rsshub_alive", lambda **kw: False)
     monkeypatch.setattr(local.socket, "create_connection", lambda *a, **kw: (_ for _ in ()).throw(ConnectionRefusedError()))
-    monkeypatch.setattr(local.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(poll=lambda: 1))
+    child = SimpleNamespace(pid=10001, poll=lambda: 1, wait=lambda **kw: 1)
+    monkeypatch.setattr(local_process.subprocess, "Popen", lambda *a, **kw: child)
     sleeps = []
-    monkeypatch.setattr(local.time, "sleep", sleeps.append)
+    monkeypatch.setattr(local_process.time, "sleep", sleeps.append)
     assert local.start_rsshub_if_needed() is False
     assert sleeps == []
 
@@ -67,17 +73,14 @@ def test_failed_child_exits_without_thirty_health_poll_rounds(tmp_path, monkeypa
 def test_startup_deadline_stops_only_the_child_it_started(tmp_path, monkeypatch):
     entrypoint(tmp_path, monkeypatch)
     now, terminated = [0.0], []
-    monkeypatch.setattr(local.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(local.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(local_process, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
     monkeypatch.setattr(local.socket, "create_connection", lambda *a, **kw: (_ for _ in ()).throw(ConnectionRefusedError()))
 
-    def unhealthy(**kwargs):
-        now[0] += kwargs.get("timeout_s", 3)
-        return False
-
-    monkeypatch.setattr(local, "rsshub_alive", unhealthy)
-    child = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True), wait=lambda **kw: 0)
-    monkeypatch.setattr(local.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(local, "rsshub_alive", lambda: False)
+    child = SimpleNamespace(pid=10002, poll=lambda: None, wait=lambda **kw: 0)
+    monkeypatch.setattr(local_process.subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(local_process, "terminate_owned", lambda record: terminated.append(record["pid"]) or True)
     assert local.start_rsshub_if_needed() is False
-    assert now[0] <= 15
-    assert terminated == [True]
+    assert now[0] == 15
+    assert terminated == [child.pid]

@@ -100,6 +100,37 @@ def test_background_damage_to_other_subject_does_not_support_proposed_target():
     assert normalize(REFINERY_REWRITE, REFINERY_TITLE, facts) == ""
 
 
+@pytest.mark.parametrize("lead,detail,drawing,approved,reason", [
+    (
+        "美国众议院周三通过一项法案，拟限制国会议员交易股票及其他金融资产。",
+        "法案拟禁止国会议员及其直系亲属购买股票，现提交参议院。",
+        "以众议院议事厅轮廓为背景，一只手将无字法案文件递向议事台，旁边放着股票曲线形状的纸片与禁止符号。",
+        "以众议院议事厅轮廓为背景，一只手将无字法案文件递向议事台，旁边放着股票曲线形状的纸片，不画禁止符号。",
+        "unsupported_enforcement",
+    ),
+    (
+        "哥伦比亚总统阿贝拉尔多·德拉埃斯普里埃利亚称，帕斯托一架无人机袭击似乎针对他。",
+        "总统表示自己乘坐的直升机已经改道。",
+        "一架无人机从一架直升机旁掠过，直升机保持完整。",
+        "单独呈现一架无人机的轮廓，不画无人机从直升机旁掠过。",
+        "unsupported_aircraft_pass",
+    ),
+])
+def test_real_false_passing_scenes_are_caught_before_image_generation(lead, detail, drawing, approved, reason):
+    title = "事件最新进展"
+    prefix = lead + lead[:-1] + w.NEWS_DRAWING_MARKER
+    audit = {}
+    assert normalize(prefix + drawing, title, lead + detail, audit=audit) == ""
+    assert audit["reason"] == reason
+    assert normalize(prefix + approved, title, lead + detail) == prefix + approved
+
+
+def test_reported_aircraft_pass_remains_available_to_the_illustration():
+    facts = "机场通报一架飞机从救援直升机旁掠过。"
+    scene = facts + facts[:-1] + w.NEWS_DRAWING_MARKER + "一架飞机从救援直升机旁掠过。"
+    assert normalize(scene, "机场通报飞机掠过直升机", facts) == scene
+
+
 def test_long_visual_details_do_not_dilute_fact_anchor_or_get_sliced():
     scene = STREET_SCENE + "建筑以柔和色块呈现，前景和远景层次分明，衣物及所有物体表面纯色留白。" * 4
     assert normalize(scene, STREET_TITLE, STREET_FACTS) == scene

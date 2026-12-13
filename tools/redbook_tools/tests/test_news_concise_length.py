@@ -27,7 +27,7 @@ DETAILS = [
 ]
 SHORT = LEAD + "".join(DETAILS[:4])
 LONG = LEAD + "".join(DETAILS)
-COMMENT = "此次调整增加夜间出行选择，具体实施效果仍待试行数据验证。"
+COMMENT = "周末夜班公交给晚班乘客增加换乘选择，运营公司提前公布时刻表也能减少乘客按旧时刻候车的风险。"
 
 
 def article(content, comment=COMMENT):
@@ -143,6 +143,23 @@ def test_long_initial_copy_is_resummarized_once_and_retains_core_facts(monkeypat
     assert result.post.platform["news"]["length_review"]["rewrite_count"] == 1
     assert calls[0]["preserve_body"] is True
     assert all(call.get("concise_news") is True for call in calls)
+
+
+def test_candidate_excludes_recommended_stories_from_source_and_prompt(monkeypatch):
+    picked = source(LONG + " 推荐阅读 另一项完全无关的新闻")
+    monkeypatch.setattr(__import__(__name__), "source", lambda: picked)
+    result, calls, _ = run_candidate(monkeypatch, [draft(SHORT)])
+    assert result.status == "success"
+    assert "另一项完全无关的新闻" not in calls[0]["prompt_hint"]
+    assert result.post.platform["news"]["picked"]["content"] == LONG
+
+
+def test_overlong_news_title_rewrites_instead_of_slicing_a_word(monkeypatch):
+    title = "市交通局发布全市周末夜间公交末班车运营调整安排"
+    result, calls, _ = run_candidate(monkeypatch, [draft(SHORT, title=title), draft(SHORT)])
+    assert result.status == "success"
+    assert len(calls) == 2 and "title_too_long" in calls[1]["prompt_hint"]
+    assert result.post.title == draft(SHORT)["title"]
 
 def test_single_post_entry_resummarizes_before_saving(monkeypatch):
     picked = source()
@@ -370,9 +387,9 @@ def test_single_post_enables_concise_writer_at_actual_request_boundary(monkeypat
     assert post.platform["news"]["length_review"]["rewrite_count"] == 0
     assert len(requests) == 1
     system, user = (str(message.content) for message in requests[0])
-    for text in (system, user):
-        assert "180–200字" in text and "60–80字" in text
-        assert "150–220字" in text and "50–100字" in text
+    assert "150–220字" in system and "50–100字" in system
+    assert "180–200字" in system and "60–80字" in system
+    assert "180–200字" not in user and "60–80字" not in user
     assert "Body <= 1000" not in system
     assert "at least 200" not in system
     assert "expand it" not in system

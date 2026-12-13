@@ -2898,6 +2898,9 @@ def _rss_fetch_articles(
     max_records: int,
     timeout_s: float,
 ) -> list[NewsItem]:
+    import httpx
+    from src.network import https_context
+
     # Google News RSS can rate-limit consecutive keyword queries (observed as
     # intermittent ``[Errno 2] No such file or directory`` / connection resets).
     # Add a small delay before the first attempt plus one retry so a single
@@ -2909,26 +2912,22 @@ def _rss_fetch_articles(
     for attempt in range(1, attempts + 1):
         if attempt > 1:
             time.sleep(float(os.getenv("NEWS_RSS_RETRY_DELAY_S") or "3.0"))
-        request = urllib.request.Request(
-            feed_url,
-            headers={"User-Agent": "Mozilla/5.0 (redbook_workflow RSS)"},
-            method="GET",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=timeout_s) as response:
-                payload = response.read()
+            # Same proxy-aware transport as registry feeds, without WinINet DNS probes.
+            with httpx.Client(verify=https_context(), trust_env=True, timeout=timeout_s, follow_redirects=True) as client:
+                response = client.get(feed_url, headers={"User-Agent": "Mozilla/5.0 (redbook_workflow RSS)"})
+                response.raise_for_status()
             return _rss_items_from_xml(
-                payload,
+                response.content,
                 source_name=source_name,
                 fallback_language=fallback_language,
             )[: max(1, int(max_records))]
-        except urllib.error.HTTPError as exc:
-            last_error = RuntimeError(f"{source_name} RSS HTTP error {exc.code}")
-        except urllib.error.URLError as exc:
-            reason = _juhe_text(getattr(exc, "reason", "") or "network error")
-            last_error = RuntimeError(f"{source_name} RSS request failed: {reason}")
-        except TimeoutError as exc:
+        except httpx.HTTPStatusError as exc:
+            last_error = RuntimeError(f"{source_name} RSS HTTP error {exc.response.status_code}")
+        except httpx.TimeoutException:
             last_error = RuntimeError(f"{source_name} RSS request timed out")
+        except (httpx.HTTPError, httpx.InvalidURL, OSError) as exc:
+            last_error = RuntimeError(f"{source_name} RSS request failed: {type(exc).__name__}")
     raise last_error if last_error is not None else RuntimeError(f"{source_name} RSS request failed")
 
 
@@ -3318,10 +3317,11 @@ _MANUAL_NEWS_COUNTRY_KEYS = ("sourcecountry", "country", "国家", "地区")
 _MANUAL_NEWS_LANGUAGE_KEYS = ("language", "lang", "语言")
 
 
-def _manual_first_text(record: dict[str, Any], keys: tuple[str, ...]) -> str:
+def _manual_first_text(record: dict[str, Any], keys: tuple[str, ...], *, preserve_lines: bool = False) -> str:
     for key in keys:
         if key in record:
-            value = _juhe_text(record.get(key))
+            raw = record.get(key)
+            value = str(raw or "").strip() if preserve_lines else _juhe_text(raw)
             if value:
                 return value
     return ""
@@ -3336,7 +3336,7 @@ def _manual_news_url(title: str, url: str) -> str:
 
 def _manual_record_to_news_item(record: dict[str, Any]) -> NewsItem | None:
     title = _manual_first_text(record, _MANUAL_NEWS_TITLE_KEYS)
-    content = _manual_first_text(record, _MANUAL_NEWS_CONTENT_KEYS)
+    content = _manual_first_text(record, _MANUAL_NEWS_CONTENT_KEYS, preserve_lines=True)
     desc = _manual_first_text(record, _MANUAL_NEWS_DESC_KEYS)
     if not title:
         title = (desc or content).splitlines()[0].strip() if (desc or content) else ""
@@ -4108,11 +4108,6 @@ def fetch_daily_news_candidates(
             try:
                 _load_juhe_config()
                 provider_plan.append("juhe")
-            except Exception:
-                pass
-            try:
-                _load_additional_news_source_key("tianapi")
-                provider_plan.append("tianapi")
             except Exception:
                 pass
             additional_sources = _load_additional_news_sources_config()

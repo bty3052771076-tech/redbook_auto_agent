@@ -10,11 +10,11 @@ from pathlib import Path
 from src.storage.models import Post
 
 
-REVIEW_CACHE_VERSION = "news-vision-v3-full-input"
+REVIEW_CACHE_VERSION = "news-vision-v6-event-and-map-evidence"
 
 
 def reviewer_configuration() -> dict[str, str]:
-    return {
+    values = {
         name: os.getenv(name, "").strip()
         for name in (
             "VLM_REVIEW_PROVIDER", "VLM_REVIEW_MODEL", "MINIMAX_VLM_MODEL",
@@ -23,6 +23,15 @@ def reviewer_configuration() -> dict[str, str]:
             "ARK_BASE_URL", "ALIYUN_LLM_BASE_URL",
         )
     }
+    if values["VLM_REVIEW_PROVIDER"].lower() == "ccswitch":
+        from src.workflow.vision_review import load_vision_review_config
+
+        try:
+            snapshot = load_vision_review_config().platform_snapshot
+        except (ValueError, RuntimeError):
+            snapshot = None
+        values["ccswitch_reviewer"] = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+    return values
 
 
 def visual_review_fingerprint(post: Post, viewpoint: str = "") -> str:

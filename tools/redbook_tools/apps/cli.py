@@ -89,9 +89,9 @@ from src.publish.draft_delivery import (
 from src.publish.delivery_state import DeliveryStateStore, terminal_action_block_reason
 from src.publish.targets import normalize_publish_platform, publish_targets
 from src.publish.toutiao_steps import adapt_post_for_toutiao, run_save_toutiao_draft_sync
+from src.storage.delivery_history import delivered_post_history
 from src.storage.files import (
     append_run_record,
-    iter_posts,
     list_executions,
     list_posts,
     load_post,
@@ -1068,7 +1068,10 @@ def _review_with_bounded_image_repair(
     if phase != "second_reviewed":
         raise ValueError(f"IMAGE_REPAIR_EVIDENCE_INVALID: unknown phase {phase}")
     second_result = decode(journal["second"]["review"])
-    selected_index = 2 if second_result.score > first_result.score else 1
+    selected_index = 2 if (
+        (_vision_review_passes(second_result), second_result.score)
+        > (_vision_review_passes(first_result), first_result.score)
+    ) else 1
     candidate = journal["second"] if selected_index == 2 else journal["first"]
     result = second_result if selected_index == 2 else first_result
     restore_image_candidate(post, candidate, viewpoint)
@@ -1184,7 +1187,7 @@ def _run_auto_quality_gate(
     report = None if _parallel_worker else validate_post_batch(
         posts,
         expected_count=expected_count,
-        historical_posts=iter_posts(),
+        historical_posts=delivered_post_history(),
     )
     report_issues = report.issues if report is not None else []
     errors = [issue.message for issue in report_issues]
@@ -4244,7 +4247,9 @@ def editorial_agent_command(
             # Preserve cross-item dedupe when an old plan contains several
             # outputs of the same column; do not send failed ancestors to it.
             if approved:
-                batch = validate_post_batch([*approved, post], expected_count=len(approved) + 1, historical_posts=list_posts())
+                batch = validate_post_batch(
+                    [*approved, post], expected_count=len(approved) + 1, historical_posts=delivered_post_history(),
+                )
                 if batch.issues:
                     retain_artifact(post, context, "rejected")
                     return [issue.message for issue in batch.issues]

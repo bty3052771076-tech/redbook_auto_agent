@@ -284,8 +284,9 @@ def _body_snippet_for_prompt(body: str, *, limit: int = 180) -> str:
     return _clip_text(" ".join(kept), limit=limit)
 
 
-NEWS_IMAGE_PROMPT_VERSION = "2026-10-02-single-scene-v6"
-MINIMAX_NEWS_IMAGE_PROMPT_VERSION = "2026-11-18-wordless-scene-v7"
+NEWS_IMAGE_PROMPT_VERSION = "2026-12-10-single-scene-v10"
+MINIMAX_NEWS_IMAGE_PROMPT_VERSION = "2026-12-10-wordless-scene-v8"
+NEWS_DRAWING_MARKER = "的概念示意，绘制："
 
 
 def clean_news_image_event(value: str) -> str:
@@ -296,7 +297,11 @@ def clean_news_image_event(value: str) -> str:
     if match:
         text = re.split(r"具体画面[：:]", match.group(1), maxsplit=1)[0]
     text = re.sub(r"^(?:每日新闻|每日假新闻)(?:[｜:：—\s-]+)?", "", text)
-    return text.strip()
+    # Expand the writer's own anchor, never a replacement from the article.
+    # The scene gate still checks the complete lead against the accepted copy.
+    text = re.sub(r"^([^。！？!?]+)([。！？!?])\s*绘制[：:]", r"\1\2\1" + NEWS_DRAWING_MARKER, text)
+    return re.sub(r"^((.+?)[。！？!?]\s*\2)的概念示意，绘制\s*[：:]?\s*",
+                  r"\1" + NEWS_DRAWING_MARKER, text).strip()
 
 
 def _news_image_fact_context(body: str) -> str:
@@ -331,14 +336,15 @@ def _news_visual_scene(*, title: str, body: str, prompt_hint: str) -> str:
     event = clean_news_image_event(prompt_hint) or clean_news_image_event(title)
     # Older writer contracts prepend a factual lead for provenance. Only the
     # explicit concept scene is drawable; full facts still reach vision review.
-    lead, separator, scene = event.partition("。")
+    match = re.match(r"^.+?[。！？!?]\s*", event)
+    lead, scene = (match.group().rstrip(), event[match.end():]) if match else ("", "")
     if (
-        separator
-        and scene
-        and _news_image_fact_context(body).startswith(lead + separator)
+        lead and scene
+        and _news_image_fact_context(body).startswith(lead)
         and re.search(r"(?:概念|政策|立场|编辑)示意", scene)
     ):
-        event = scene.strip()
+        core, marker, drawing = scene.partition(NEWS_DRAWING_MARKER)
+        event = drawing.strip() if marker and core == lead[:-1] and drawing.strip() else scene.strip()
     return event
 
 
@@ -371,8 +377,9 @@ def _build_aliyun_image_prompt(
         "竖版3:4，彩色平面编辑示意插画。只呈现上述一个地点、同一时刻的主体动作和状态，背景简洁。",
         "单幅画面铺满画布，不分栏、不留文字区域。",
         "角色、地点与状态以已证实事实为准；声明或计划仅表现表达或讨论，不画成已实施结果。",
-        "未经证实的指控不画成事实；未知外貌与环境用概括示意。",
-        "人物造型概括化、五官简化。衣物及所有物体表面纯色留白，画面无文字或标识。",
+        "分开发言只呈现一方，不画同场对峙；议案按已证实的提交、审议或表决结果绘制，未生效不画禁令符号。",
+        "未经证实的指控不画成事实；疑似事件只画已确认的回应，不画命中、准星或现场复现。未知外貌与环境用概括示意。",
+        "场景未指定人物就不画人。只有场景点名的公众人物可画可辨识面孔。衣物及所有物体表面纯色留白，画面无文字或标识。",
         "使用干净平涂色块和清晰轮廓。仅画场景已列出的必要人物、物件与环境。",
     ]
     if repair_hint:

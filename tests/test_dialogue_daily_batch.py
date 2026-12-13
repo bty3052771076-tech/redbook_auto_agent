@@ -1,6 +1,7 @@
 """Same-thread rollover with real PostgreSQL and offline tool effects."""
 
 from datetime import datetime, timedelta
+from threading import Barrier
 import time
 from uuid import uuid4
 
@@ -12,11 +13,12 @@ from backend.dialogue_store import fingerprint
 from backend.dialogue_worker import run_agent
 from src.publish.draft_delivery import content_revision_fingerprint
 from src.storage.files import load_post, save_post
-from src.storage.models import Post, PostStatus
+from src.storage.models import AssetInfo, Post, PostStatus
 from test_conversational_agent_cancellation import no_external_work
 from test_conversational_agent_framework import ScriptedToolChatModel, pg_agent_checkpointer
 from test_conversational_agent_store import dialogue_store
 from test_conversational_agent_worker import call
+from test_dialogue_autonomous_delivery import LongTaskModel, begin
 
 
 REQUEST = '生成1条每日新闻，1条每日AI资讯，并保存到草稿箱中，不需要对图片进行评分硬门槛。'
@@ -28,6 +30,136 @@ def test_only_explicit_generation_quantities_activate_the_delivery_guard():
         'targets': {'daily_news': 10}, 'save': False}
     assert daily_request('查看上次生成10条每日新闻的状态') == {}
     assert daily_request('不要生成10条每日新闻') == {}
+
+
+@pytest.mark.parametrize('managed,review', [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize('count', [2, 10])
+def test_first_image_can_overlap_next_managed_news_without_platform_writes(
+        dialogue_store, pg_agent_checkpointer, tmp_path, managed, review, count):
+    store, cid = dialogue_store
+    prefix = '完全托管：' if managed else ''
+    extra = '逐篇配图并审查，' if review else ''
+    execution = begin(store, cid, prefix + f'生成{count}条每日新闻，{extra}仅保留本地。')
+    base = tmp_path / 'data'
+    ids = [uuid4().hex for _ in range(count)]
+    first = ids[0]
+    peers = ids[1:3]
+    pair = Barrier(1 + len(peers), timeout=10)
+
+    def execute(name, arguments, action):
+        if name == 'generate_news':
+            pid = arguments['material_id']
+            assert pid in ids
+            if managed and pid in peers:
+                pair.wait()
+            post = Post(id=pid, title='Event ' + pid, body='Unchanged verified source content.',
+                        platform={'news': {'column': 'daily_news'}})
+        elif name == 'review_draft':
+            post = load_post(arguments['post_id'], base=base)
+            assert post.assets
+            return {'ok': True, 'passed': True, 'revision_fingerprint': content_revision_fingerprint(post)}
+        else:
+            assert name == 'create_image'
+            post = load_post(arguments['post_id'], base=base)
+            if managed and post.id == first:
+                pair.wait()
+            post.assets = [AssetInfo(path=str(tmp_path / (post.id + '.png')))]
+        save_post(post, base=base)
+        return {'ok': True, 'post_ids': [post.id]}
+
+    def write(pid):
+        return call('generate_news', {'material_id': pid, 'column': 'daily_news'}, 'make-' + pid)
+
+    def paint(pid):
+        return call('create_image', {'post_id': pid}, 'paint-' + pid)
+
+    responses = [write(first), AIMessage(content='', tool_calls=[write(pid).tool_calls[0] for pid in peers])]
+    if not managed:
+        responses.append(paint(first))
+    responses.extend(paint(pid) for pid in peers)
+    for pid in ids[3:]:
+        responses.append(write(pid))
+        if not managed or pid == ids[-1]:
+            responses.append(paint(pid))
+    if review:
+        responses.append(AIMessage(content='', tool_calls=[
+            call('review_draft', {'post_id': pid}, 'review-' + pid).tool_calls[0] for pid in ids]))
+    responses.append(AIMessage(content='Complete.'))
+    model = LongTaskModel(responses=responses)
+    _, saver = pg_agent_checkpointer
+    with saver() as (checkpoint, _):
+        result = run_agent(store, cid, execution, model, checkpoint,
+                           env={'REDBOOK_RUNTIME_ROOT': str(tmp_path)}, executor=execute)
+
+    assert result['goal']['state'] == 'completed' and not result['requests']
+    actions = store.actions(cid)
+    assert sorted(a['tool'] for a in actions) == sorted(
+        (['create_image', 'generate_news'] + (['review_draft'] if review else [])) * count)
+    assert all(a['status'] == 'succeeded' for a in actions)
+    for pid in ids:
+        post = load_post(pid, base=base)
+        assert post.body == 'Unchanged verified source content.' and len(post.assets) == 1
+    assert len(model.requests) == len(responses)
+    if managed:
+        answer = store.conversations.get(cid)['messages'][-1]['content']
+        assert f'本轮每日新闻写稿 {count} 次' in answer and '同一材料编号 0 次' in answer
+
+
+def test_mistyped_material_does_not_reserve_a_managed_slot(dialogue_store, pg_agent_checkpointer, tmp_path):
+    store, cid = dialogue_store
+    execution = begin(store, cid, '完全托管：生成2条每日新闻，仅保留本地。')
+    directory = tmp_path / 'dialogue'
+    folder = directory / cid / 'materials'
+    folder.mkdir(parents=True)
+    ids = [uuid4().hex, uuid4().hex]
+    for mid in ids:
+        (folder / (mid + '.json')).write_text('{}', encoding='utf-8')
+
+    def execute(name, args, action):
+        assert name == 'generate_news' and args['material_id'] in ids
+        post = Post(title=args['material_id'], body='Verified independent event.',
+                    assets=[AssetInfo(path=str(tmp_path / 'fixture.png'))], platform={'news': {'column': 'daily_news'}})
+        save_post(post, base=tmp_path / 'data')
+        return {'ok': True, 'post_ids': [post.id]}
+
+    model = LongTaskModel(responses=[
+        *[call('generate_news', {'material_id': mid, 'column': 'daily_news'}, mid) for mid in [ids[0][:-2], *ids]],
+        AIMessage(content='Complete.')])
+    _, saver = pg_agent_checkpointer
+    with saver() as (checkpoint, _):
+        result = run_agent(store, cid, execution, model, checkpoint, directory=directory,
+                           env={'REDBOOK_RUNTIME_ROOT': str(tmp_path)}, executor=execute)
+    assert result['goal']['state'] == 'completed'
+    assert result['goal']['generation_attempts']['daily_news'] == 2
+    assert len(store.actions(cid)) == 2
+
+
+def test_managed_review_is_bound_to_current_local_revision(tmp_path):
+    from types import SimpleNamespace
+    from backend.dialogue_worker import AgentRuntime
+
+    post = Post(title='News', body='Verified body', assets=[AssetInfo(path='news.png')],
+                platform={'news': {'column': 'daily_news'}})
+    base = tmp_path / 'data'
+    save_post(post, base=base)
+    actions = []
+    runtime = AgentRuntime(SimpleNamespace(actions=lambda cid: actions), 'test', 'run',
+                           env={'REDBOOK_RUNTIME_ROOT': str(tmp_path)})
+    runtime.owned_posts = lambda: [post.id]
+    goal = dict(objective='完全托管：生成两条每日新闻，逐篇配图并审查', batch_date=batch_date(),
+                delivery={'targets': {'daily_news': 2}, 'save': False},
+                slots={'01': dict(post_id=post.id, version=1, column='daily_news')})
+    row = runtime.inventory(goal)['drafts'][0]
+    assert not row['local_ready'] and row['needs_review']
+    assert runtime.actionable_summary(goal)['actionable'][0]['tool'] == 'review_draft'
+    actions.append(dict(tool='review_draft', status='succeeded', arguments={'post_id': post.id},
+                        result={'passed': True, 'revision_fingerprint': row['revision_fingerprint']}))
+    assert runtime.inventory(goal)['drafts'][0]['local_ready']
+    post.body = 'Revised body'
+    save_post(post, base=base)
+    assert not runtime.inventory(goal)['drafts'][0]['local_ready']
+    goal['objective'] = '完全托管：生成两条每日新闻，无需逐篇审查'
+    assert runtime.inventory(goal)['drafts'][0]['local_ready']
 
 
 def test_published_or_stale_receipt_does_not_count_as_a_saved_draft(tmp_path):

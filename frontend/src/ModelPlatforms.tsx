@@ -8,7 +8,7 @@ type Connection = { connection_id: string; name: string; adapter: string; base_u
   credential_ref: string; billing: string; enabled: boolean; authorization: { expires_at: number; max_requests: number } | null };
 type Entry = { model_ref: string; connection_id: string; connection_name: string; upstream_model_id: string; name: string; parameters: Record<string, string | number>;
   enabled: boolean; favorite: boolean; origin: string; catalog_missing: boolean; billing: string; context_window?: number | null;
-  capabilities: Record<string, { tested_at: number }>; eligible: Record<string, string> };
+  capabilities: Record<string, { tested_at: number }>; eligible: Record<string, string>; request_limit_exempt?: boolean };
 type Catalog = { revision: number; connections: Connection[]; models: Entry[]; roles: Record<string, string> };
 type Preset = { id: string; name: string; adapter: string; base_url: string; network: string; auth_mode: string };
 export type ModelChoice = { id: string; label: string; model: string; disabledReason?: string; group?: string };
@@ -116,6 +116,9 @@ export function ModelPlatforms({ call, legacyModels, defaultRoles, onChanged }: 
     return () => { stopped = true; window.clearTimeout(timer); };
   }, [operation?.operation_id, operation?.status]);
   const connection = catalog.connections.find(c => c.connection_id === selected);
+  const connectionModels = catalog.models.filter(m => m.connection_id === selected);
+  const anyExempt = connectionModels.some(m => m.request_limit_exempt);
+  const allExempt = anyExempt && connectionModels.every(m => m.request_limit_exempt);
   const checking = operation?.status === "running";
   function open(type: typeof dialog) { opener.current = document.activeElement as HTMLElement; setEditingModel(""); setForm({}); setError(""); setNotice(""); setDialog(type); }
   function close() { setDialog(null); setForm({}); opener.current?.focus(); }
@@ -157,13 +160,14 @@ export function ModelPlatforms({ call, legacyModels, defaultRoles, onChanged }: 
       <strong>{c.name}</strong><small>{c.adapter} · {c.enabled ? "启用" : "停用"}</small></button>)}{!catalog.connections.length && <p>暂无自定义连接</p>}</aside>
       <section className="mp-detail">{connection ? <><h3>{connection.name}</h3><dl><dt>API 基址</dt><dd>{connection.base_url}</dd><dt>协议</dt><dd>{connection.adapter}</dd>
         <dt>凭据</dt><dd>{connection.adapter === "ccswitch_responses" ? "沿用 Codex 的 ChatGPT 登录；禁止付费 API 回退" : connection.auth_mode === "none" ? "本机无认证" : connection.credential_ref ? "已配置（不显示密钥）" : "未配置"}</dd>
-        <dt>计费声明</dt><dd>{billingLabels[connection.billing]}</dd><dt>本地授权</dt><dd>{connection.authorization ? `${connection.authorization.max_requests} 次请求 · ${new Date(connection.authorization.expires_at * 1000).toLocaleString("zh-CN")}` : "未授权"}</dd></dl>
+        <dt>计费声明</dt><dd>{billingLabels[connection.billing]}</dd><dt>本地授权有效期</dt><dd>{connection.authorization ? new Date(connection.authorization.expires_at * 1000).toLocaleString("zh-CN") : "未授权"}</dd>
+        <dt>本地请求次数</dt><dd>{allExempt ? "不限次数" : connection.authorization ? `${connection.authorization.max_requests} 次${anyExempt ? "（GPT-6 Luna 不计入）" : ""}` : "未授权"}</dd></dl>
         <div className="mp-actions"><button disabled={busy || checking} onClick={() => start("/api/model-platforms/checks", { connection_id: selected, purpose: "connection" })}><ShieldCheck size={16} />检查连接</button>
           <button disabled={busy || checking} onClick={() => start(`/api/model-platforms/connections/${selected}/discover`)}><RefreshCw size={16} />更新模型列表</button>
           <button disabled={busy} onClick={() => open("model")}><Plus size={16} />添加模型</button><button disabled={busy} onClick={() => open("authorization")}><ShieldCheck size={16} />授权此连接</button>
           {connection.auth_mode !== "none" && <button disabled={busy} onClick={() => open("credential")}><KeyRound size={16} />替换凭据</button>}
           <button disabled={busy} onClick={() => mutate(`/api/model-platforms/connections/${selected}`, "PATCH", { enabled: !connection.enabled })}>{connection.enabled ? "停用连接" : "启用连接"}</button></div>
-        <div className="mp-inline-models">{catalog.models.filter(m => m.connection_id === selected).map(m => <div key={m.model_ref}><strong>{m.name}</strong><code>{m.upstream_model_id}</code></div>)}</div>
+        <div className="mp-inline-models">{connectionModels.map(m => <div key={m.model_ref}><strong>{m.name}</strong><code>{m.upstream_model_id}</code></div>)}</div>
       </> : <p>选择或添加供应商</p>}</section></div>}
     {tab === "models" && <section><label className="mp-search"><Search size={16} /><input aria-label="搜索模型目录" value={search} onChange={e => setSearch(e.target.value)} /></label>
       {catalog.models.filter(m => `${m.connection_name} ${m.name} ${m.upstream_model_id}`.toLowerCase().includes(search.toLowerCase())).map(m => <article className="mp-model" key={m.model_ref}>
@@ -176,6 +180,7 @@ export function ModelPlatforms({ call, legacyModels, defaultRoles, onChanged }: 
             }}><Settings2 size={16} /></button>
             <button aria-label={`收藏 ${m.name}`} title="收藏" aria-pressed={m.favorite} disabled={busy} onClick={() => mutate(`/api/model-platforms/models/${m.model_ref}`, "PATCH", { favorite: !m.favorite })}><Star size={16} fill={m.favorite ? "currentColor" : "none"} /></button></div></div>
         <label className="mp-checkbox"><input type="checkbox" checked={m.enabled} disabled={busy} onChange={e => mutate(`/api/model-platforms/models/${m.model_ref}`, "PATCH", { enabled: e.target.checked })} />启用模型</label>
+        {m.request_limit_exempt && <p className="mp-muted">本地请求次数：不限</p>}
         <p className={m.eligible.agent ? "mp-muted" : "mp-notice"}>主控：{m.eligible.agent || "结构化能力已验证"}</p><p className={m.eligible.writer ? "mp-muted" : "mp-notice"}>写稿：{m.eligible.writer || "文本能力已验证"}</p>
         <div className="mp-actions">{[["text", "测试文本"], ["structured", "测试结构化"], ["tools", "测试工具回环"]].map(([purpose, label]) => <button key={purpose} disabled={busy || checking || !m.enabled}
           onClick={() => start("/api/model-platforms/checks", { model_ref: m.model_ref, purpose })}><PlayIcon />{label}</button>)}</div></article>)}
@@ -230,12 +235,12 @@ export function ModelPlatforms({ call, legacyModels, defaultRoles, onChanged }: 
       {dialog === "credential" && <>{field("api_key", "替换 API Key", "password")}{field("credential_env", "或使用环境变量名称")}
         <footer className="mp-actions"><button disabled={busy} onClick={() => { if (window.confirm("清除凭据会使模型停止执行，确认清除？")) mutate(`/api/model-platforms/connections/${selected}/credential`, "DELETE", {}); }}>清除凭据</button>
           <button disabled={busy} onClick={() => mutate(`/api/model-platforms/connections/${selected}/credential`, "PUT", { api_key: form.api_key || "", credential_env: form.credential_env || "" })}><KeyRound size={16} />替换凭据</button></footer></>}
-      {dialog === "authorization" && <><p className="mp-muted">{billingLabels[connection?.billing || "unknown"]} · 金额上限未验证 · 仅限制本地请求次数</p>
+      {dialog === "authorization" && <><p className="mp-muted">{billingLabels[connection?.billing || "unknown"]} · 金额上限未验证{anyExempt ? " · GPT-6 Luna 本地次数不限" : ""}</p>
         {(["agent", "writer"] as Role[]).map(role => <label className="mp-checkbox" key={role}><input type="checkbox" checked={form[role] !== "no"} onChange={e => setForm({ ...form, [role]: e.target.checked ? "yes" : "no" })} />{roleLabels[role]}</label>)}
-        {field("max_requests", "最多请求次数", "number", "100")}{field("hours", "授权有效小时", "number", "24")}
+        {!allExempt && field("max_requests", anyExempt ? "其他模型最多请求次数" : "最多请求次数", "number", "100")}{field("hours", "授权有效小时", "number", "24")}
         <label className="mp-checkbox"><input type="checkbox" checked={form.risk === "yes"} onChange={e => setForm({ ...form, risk: e.target.checked ? "yes" : "no" })} />确认承担此连接的费用风险</label>
         <footer className="mp-actions"><button disabled={busy} onClick={close}>取消</button><button disabled={busy || form.risk !== "yes"} onClick={() => mutate(`/api/model-platforms/connections/${selected}/authorization`, "PUT", {
-          roles: ["agent", "writer"].filter(role => form[role] !== "no"), risk_accepted: true, max_requests: Number(form.max_requests || 100), expires_at: Date.now() / 1000 + Number(form.hours || 24) * 3600,
+          roles: ["agent", "writer"].filter(role => form[role] !== "no"), risk_accepted: true, max_requests: Number(allExempt ? connection?.authorization?.max_requests || 100 : form.max_requests || 100), expires_at: Date.now() / 1000 + Number(form.hours || 24) * 3600,
         })}><ShieldCheck size={16} />保存授权</button></footer></>}
     </section></div>}
   </section>;

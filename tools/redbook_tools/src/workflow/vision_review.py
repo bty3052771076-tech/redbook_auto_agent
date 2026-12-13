@@ -107,6 +107,11 @@ def parse_vision_review(value: str | Mapping[str, Any]) -> VisionReviewResult:
 def configured_vision_review_model(provider: str | None = None) -> str:
     provider_name = (provider or os.getenv("VLM_REVIEW_PROVIDER") or "").strip().lower()
     explicit = (os.getenv("VLM_REVIEW_MODEL") or "").strip()
+    if provider_name == "ccswitch":
+        try:
+            return _ccswitch_review_config(explicit).model
+        except (ValueError, RuntimeError):
+            return ""
     if explicit:
         return explicit
     if provider_name == "volcengine":
@@ -123,8 +128,22 @@ def configured_vision_review_model(provider: str | None = None) -> str:
     return ""
 
 
+def _ccswitch_review_config(expected_model: str) -> LLMConfig:
+    from src.model_platforms.integration import platform_config
+
+    config = platform_config("writer")
+    snapshot = config.platform_snapshot if config is not None else None
+    if not snapshot or snapshot.get("adapter") != "ccswitch_responses" or snapshot.get("billing") != "subscription":
+        raise RuntimeError("CC Switch 视觉复核需要已选定的订阅写稿模型；不自动更换连接")
+    if expected_model and config.model != expected_model:
+        raise RuntimeError("指定的 CC Switch 视觉模型与本次订阅写稿模型不一致")
+    return config
+
+
 def load_vision_review_config() -> LLMConfig:
     provider = (os.getenv("VLM_REVIEW_PROVIDER") or "").strip().lower()
+    if provider == "ccswitch":
+        return _ccswitch_review_config((os.getenv("VLM_REVIEW_MODEL") or "").strip())
     model = configured_vision_review_model(provider)
     if provider not in {"aliyun", "volcengine", "minimax"} or not model:
         raise RuntimeError("没有选择具备免费额度的视觉复核模型")
@@ -198,6 +217,23 @@ def _invoke_vision_review_request(
     prompt: str,
     image_path: Path,
 ) -> str | Mapping[str, Any]:
+    if (config.platform_snapshot or {}).get("adapter") == "ccswitch_responses":
+        from src.model_platforms.integration import invoke
+        from src.model_platforms.security import PlatformError
+
+        messages = [
+            {"role": "system", "content": "You are a visual content reviewer. Return only the requested JSON."},
+            {"role": "user", "content": [
+                {"type": "input_text", "text": prompt},
+                {"type": "input_image", "image_url": _image_data_url(image_path)},
+            ]},
+        ]
+        try:
+            return invoke(config, messages, max_tokens=1100).content
+        except PlatformError as exc:
+            if exc.code not in {"CCSWITCH_HTTP_502", "CCSWITCH_HTTP_503", "CCSWITCH_HTTP_504"}:
+                raise
+        return invoke(config, messages, max_tokens=1100).content
     if config.provider == "minimax" and config.model == "MiniMax-M3":
         from openai import OpenAI
 
@@ -277,13 +313,27 @@ def review_post_image(
     generation_prompt = ""
     if isinstance(image_meta, Mapping):
         generation_prompt = str(image_meta.get("prompt") or "").strip()
-    prompt = (
+    criteria = (
         "你是小红书新闻草稿的视觉质检员。判断图片是否与标题、正文事实和评价视角一致。"
         "不要根据图片补造新闻事实。若图中文字存在明显乱码、错误品牌或虚假数字，也应判定不通过。"
         "若生图提示明确禁止文字或标志，不得因缺少品牌文字或 Logo 判定不通过，"
         "应根据人物、场景、物体和动作判断语义是否一致。"
-        "仅返回严格 JSON："
-        '{"ok":true,"score":0,"issues":[],"retry_prompt":""}。'
+        "明显的事实错配必须判为不通过；图文一致且表达清楚时通常给90至100分。"
+    )
+    if isinstance(news, Mapping) and news.get("content_type", "daily_news") == "daily_news":
+        criteria = (
+            "明确区分图像错画事实，与合理省略未能拍到的现场。先识别实际画面，再与标题和正文合读，生图提示不是事实证据。"
+            "图画错人物、实物外观、已确认的结果，或把未证实的具体流程、路线、责任及现场画成事实，ok=false且分数不高于69；"
+            "不得把完好停放当作坠落结果。没有可核验的独特线索、仅通用官员和讲台或普通空白物件，ok=false且不高于79。"
+            "地图上的点位、端点或连线会暗示实况；没有精确证据便不通过，分数不高于69。地点轮廓不带端点时可以作为符号。"
+            "概念图两项线索合读必须能对应正文首句的核心动作或状态，不能把访问画成远程连线、把调查画成定罪。"
+            "不要求人脸、文字、Logo或写实现场来证明主题；若要求禁字而图中有可辨字，判为不通过。"
+            "只指出可见偏差；建议仅改变获证实的线索，不补事实。"
+        )
+    prompt = (
+        criteria +
+        "仅返回含 ok（是否通过）、score（按图给出的0至100整数）、issues（问题列表）、"
+        "retry_prompt（必要的局部修改建议）的 JSON 对象。"
         "\n"
         f"标题：{post.title}\n"
         f"正文：{post.body}\n"

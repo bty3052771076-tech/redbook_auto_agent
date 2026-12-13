@@ -42,6 +42,38 @@ def sse(result):
     return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=Fragmented(payload.encode()))
 
 
+def test_agent_luna_does_not_consume_the_local_request_limit(platform):
+    store, conn, ref = platform
+    snapshot = store.resolve('writer', ref, require_verified=False)
+    auth = snapshot['authorization']
+    usage = store.directory / 'usage.json'
+    limit = {auth['id']: auth['max_requests']}
+    usage.write_text(json.dumps(limit), encoding='utf-8')
+    client = RuntimeClient(store, transport=httpx.MockTransport(lambda _: sse(completed())))
+
+    for role in ('agent', 'writer'):
+        assert client.call(store.resolve(role, ref, require_verified=False), [
+            {'role': 'user', 'content': 'hello'}]).text == 'OK'
+    assert json.loads(usage.read_text(encoding='utf-8')) == limit
+    assert store.catalog_rows()['models'][0]['request_limit_exempt'] is True
+
+    other = store.add_model({'connection_id': conn['connection_id'], 'upstream_model_id': 'other-model',
+                             'enabled': True}, store.state()['revision'])
+    workflow = PlatformStore(store.directory, namespace='workflow')
+    for owner, model in ((store, other['model_ref']), (workflow, ref)):
+        with pytest.raises(PlatformError, match='REQUEST_BUDGET_EXHAUSTED'):
+            owner.consume(owner.resolve('writer', model, require_verified=False))
+
+
+def test_agent_luna_still_requires_current_role_authorization(platform):
+    store, conn, ref = platform
+    snapshot = store.resolve('writer', ref, require_verified=False)
+    store.authorize(conn['connection_id'], {'roles': ['agent'], 'risk_accepted': True,
+        'max_requests': 1, 'expires_at': time.time() + 3600}, store.state()['revision'])
+    with pytest.raises(PlatformError, match='BILLING_NOT_AUTHORIZED'):
+        store.consume(snapshot)
+
+
 def test_subscription_wire_contract_and_split_unicode_stream(platform):
     store, _, ref = platform
     snapshot = store.resolve('writer', ref, require_verified=False)

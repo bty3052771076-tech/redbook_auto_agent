@@ -117,7 +117,7 @@ def test_normal_close_drains_queued_calls_without_requesting_stop():
         queues.close()
 
 
-def _runner(monkeypatch, tmp_path, *, size, mode="speed", target=1):
+def _runner(monkeypatch, tmp_path, *, size, mode="speed", target=1, ordered_overlap=False):
     picks = [NewsItem(title=f"candidate {index}", url=f"https://example.invalid/{index}",
                       description=f"candidate {index}") for index in range(1, size + 1)]
     data = tmp_path / "data"
@@ -140,8 +140,10 @@ def _runner(monkeypatch, tmp_path, *, size, mode="speed", target=1):
     monkeypatch.setattr(create_post, "_daily_news_candidate_batch_indices",
                         lambda indices, **kwargs: list(indices[:kwargs.get("batch_size", size)]))
     monkeypatch.setattr(create_post, "_prefetch_daily_news_context", lambda items, **kwargs: {
-        index: (item, {}, {}, None) for index, item in enumerate(items, 1)
+        index: (item, {}, {}, item) for index, item in enumerate(items, 1)
     })
+    if ordered_overlap:
+        monkeypatch.setattr(create_post, "_daily_news_context_is_incomplete", lambda item: False)
     monkeypatch.setattr(create_post, "_daily_news_body_fact_key", lambda _: "")
     monkeypatch.setattr(create_post, "save_post", lambda post: save_post(post, data))
     monkeypatch.setattr(create_post, "save_revision", lambda revision: save_revision(revision, data))
@@ -149,8 +151,8 @@ def _runner(monkeypatch, tmp_path, *, size, mode="speed", target=1):
     def run(callback=None):
         return create_post._run_parallel_daily_news_candidates(
             picks=picks, cfgs=[], asset_paths=[], copy_assets=False,
-            auto_image_enabled=False, prompt_norm="", viewpoint_norm="",
-            target_count=target, single_material_mode=True, base_meta={},
+            auto_image_enabled=ordered_overlap, prompt_norm="", viewpoint_norm="",
+            target_count=target, single_material_mode=not ordered_overlap, base_meta={},
             progress_callback=None, post_quality_callback=None,
             required_china_count=0, required_international_conflict_count=0,
             performance_policy=PerformancePolicy.from_value(mode),
@@ -288,9 +290,10 @@ def test_worker_saved_final_image_survives_retention_and_acceptance(monkeypatch,
         assert image_post_ids[0] in {post.id for post in posts}
 
 
-@pytest.mark.parametrize("mode", ["balanced", "speed"])
-def test_capacity_stop_prevents_next_lane_and_retains_finished_text(monkeypatch, tmp_path, mode):
-    run, data, queues, stopped, release = _runner(monkeypatch, tmp_path, size=2, mode=mode, target=2)
+@pytest.mark.parametrize("mode,ordered_overlap", [("balanced", False), ("speed", False), ("balanced", True)])
+def test_capacity_stop_prevents_next_lane_and_retains_finished_text(monkeypatch, tmp_path, mode, ordered_overlap):
+    run, data, queues, stopped, release = _runner(monkeypatch, tmp_path, size=2, mode=mode, target=2,
+                                                ordered_overlap=ordered_overlap)
     running = Event()
     image_calls = []
 
@@ -332,6 +335,38 @@ def test_capacity_stop_prevents_next_lane_and_retains_finished_text(monkeypatch,
         assert rows[0]["platform"]["batch_selection"]["reason"] == "provider_capacity_exhausted"
     finally:
         release.set()
+
+
+def test_ranked_refill_does_not_prepare_after_worker_observes_quota(monkeypatch, tmp_path):
+    run, _, _, stopped, _ = _runner(monkeypatch, tmp_path, size=4, mode="balanced", target=3,
+                                    ordered_overlap=True)
+    release_quota = Event()
+    admitted = []
+
+    def prepare(**kwargs):
+        index = kwargs['candidate_index']
+        admitted.append(index)
+        if index == 2:
+            assert release_quota.wait(5)
+            return create_post._DailyNewsCandidateResult(
+                candidate_index=2, status='failed', reason='llm_request_failed', error='quota exhausted')
+        return _success(kwargs)
+
+    select = create_post._daily_news_candidate_batch_indices
+
+    def quota_at_refill(indices, **kwargs):
+        if indices[0] == 3:
+            release_quota.set()
+            assert stopped.wait(5)
+        return select(indices, **kwargs)
+
+    monkeypatch.setattr(create_post, '_prepare_daily_news_candidate', prepare)
+    monkeypatch.setattr(create_post, '_daily_news_candidate_batch_indices', quota_at_refill)
+    with pytest.raises(create_post.PartialDailyNewsError) as caught:
+        run()
+    assert sorted(admitted) == [1, 2]
+    assert [post.title for post in caught.value.posts] == ['candidate 1']
+    assert caught.value.failed_count == 1
 
 
 def test_late_worker_exception_after_capacity_stop_is_not_counted_or_retried(monkeypatch, tmp_path):

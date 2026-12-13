@@ -231,6 +231,9 @@ def prepare(monkeypatch, tmp_path, sample, scenes, *, issues=(), auto_image_enab
     def writer(*args, **kwargs):
         calls.append(kwargs["prompt_hint"])
         return deepcopy(drafts[len(calls) - 1])
+    def patch_scene(*args, **kwargs):
+        calls.append(kwargs["user_prompt"])
+        return {"image_event": (scenes[1] or "").split("的概念示意，", 1)[-1]}
     def gate(body, *args, **kwargs):
         facts_checked.append(body)
         return body
@@ -239,6 +242,7 @@ def prepare(monkeypatch, tmp_path, sample, scenes, *, issues=(), auto_image_enab
         return [], [], None
     checks = iter(issues)
     monkeypatch.setattr(w, "generate_draft", writer)
+    monkeypatch.setattr(w, "generate_json", patch_scene)
     monkeypatch.setattr(w, "_fetch_daily_news_related_images", image)
     monkeypatch.setattr(w, "_finalize_daily_news_body", gate)
     monkeypatch.setattr(w, "_repair_daily_news_mismatched_comment", lambda body, *a, **kw: body)
@@ -288,7 +292,7 @@ def test_auto_image_without_scene_stays_strict_and_never_submits_headline(monkey
     result, calls, images, checked, saved = prepare(monkeypatch, tmp_path, SAMPLES[0], [None, None])
     assert result.status == "skipped"
     assert result.reason == "image_scene_unverified"
-    assert len(calls) == len(checked) == 2
+    assert len(calls) == 2 and len(checked) == 1
     assert images == []
     assert result.draft["image_event"] == ""
     assert result.draft["image_event_audit"]["accepted"] is False
@@ -297,11 +301,12 @@ def test_auto_image_without_scene_stays_strict_and_never_submits_headline(monkey
 @pytest.mark.parametrize("sample", SAMPLES, ids=lambda s: s["id"])
 def test_one_same_writer_repair_rechecks_body_before_only_supported_scene_is_sent(monkeypatch, tmp_path, sample):
     result, calls, images, checked, saved = prepare(monkeypatch, tmp_path, sample, [sample["bad"], sample["good"]])
-    assert len(calls) == len(checked) == 2
-    assert images == [sample["good"]]
+    assert len(calls) == 2 and len(checked) == 1
+    assert images == [result.draft["image_event"]]
+    assert images[0].endswith(w.NEWS_DRAWING_MARKER + sample["good"].split("的概念示意，", 1)[-1])
     assert result.post.platform["news"]["image_event_audit"]["accepted"] is True
     assert result.draft["image_event_audit"]["attempts"][0]["accepted"] is False
-    assert "body" in calls[1] and "image_event" in calls[1]
+    assert "原始评价" not in calls[1] and "仍待核实" not in calls[1] and "image_event" in calls[1]
 
 
 def test_source_supported_scene_with_new_composition_needs_no_rewrite(monkeypatch, tmp_path):
@@ -317,7 +322,7 @@ def test_second_scene_failure_skips_with_durable_audit_and_zero_images(monkeypat
     sample = SAMPLES[1]
     result, calls, images, checked, saved = prepare(monkeypatch, tmp_path, sample, [sample["bad"], sample["bad"]])
     assert result.status == "skipped"
-    assert len(calls) == len(checked) == 2
+    assert len(calls) == 2 and len(checked) == 1
     assert images == []
     assert result.reason == "image_scene_unverified"
     assert result.draft["image_event"] == ""
@@ -339,7 +344,8 @@ def test_scene_rewrite_must_not_bypass_rewritten_body_fact_failure(monkeypatch, 
     result, calls, images, checked, saved = prepare(monkeypatch, tmp_path, sample, [sample["bad"], sample["good"]], issues=["", "unsupported_numeric_claim"])
     assert result.status == "skipped"
     assert result.reason == "unsupported_numeric_claim"
-    assert len(calls) == len(checked) == 2
+    assert len(calls) == 2 and len(checked) == 1
+    assert result.draft["body"] == checked[0]
     assert images == []
 
 

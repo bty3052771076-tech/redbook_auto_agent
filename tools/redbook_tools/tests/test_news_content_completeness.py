@@ -43,6 +43,16 @@ def test_long_source_cannot_be_reduced_to_one_fact_fragment():
     assert _daily_news_content_is_too_thin(body, source)
 
 
+def test_double_escaped_news_field_separators_do_not_merge_the_draft_fields():
+    body = r"内容：\n厂商修复了命令中\n被错误解析的问题。\n\n评价：修复保留原命令含义。\r\n日期：2026-12-10\n来源：公告"
+    fields = create_post._extract_rendered_daily_news_body_fields(body)
+
+    assert fields["内容"] == r"厂商修复了命令中\n被错误解析的问题。"
+    assert fields["评价"] == "修复保留原命令含义。"
+    assert fields["日期"] == "2026-12-10"
+    assert fields["来源"] == "公告"
+
+
 def test_short_source_does_not_force_unsupported_detail():
     source = SimpleNamespace(description="简短公告：产品今日开放。", content="")
     body = "内容：\n公司今日开放该产品。\n\n评价：\n需观察使用情况。\n\n日期：2026-09-29\n\n来源：公告"

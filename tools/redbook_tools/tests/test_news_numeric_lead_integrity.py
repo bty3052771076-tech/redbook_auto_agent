@@ -40,7 +40,7 @@ def source(description=SETTLER_SOURCE):
 
 
 def body(content):
-    return f"内容：\n{content}\n\n评价：\n相关责任认定与后续处置仍待观察。\n\n日期：2026-09-30\n\n来源：guardian"
+    return f"内容：\n{content}\n\n评价：\n返家家庭遭袭且住房被焚，现场安全人员到场却未能控制局面，保障居民返家的前提是制止针对他们的暴力。\n\n日期：2026-09-30\n\n来源：guardian"
 
 
 @pytest.mark.parametrize("title,tail", [
@@ -50,6 +50,17 @@ def body(content):
 def test_real_run_contextless_bodies_fail_lead_gate(title, tail):
     # These bodies passed the old generic/thin gates despite missing the event.
     assert w._daily_news_quality_issue(title, body(tail)) == "missing_lead_event"
+
+
+@pytest.mark.parametrize("decision,missing", [
+    ("将基准借贷利率上调", False),
+    ("计划将基准借贷利率上调", True),
+    ("并未将基准借贷利率上调", True),
+    ("将基准借贷利率下调", True),
+])
+def test_rate_hike_headline_requires_the_reported_rate_action(decision, missing):
+    content = f"美联储利率制定委员会一致投票，{decision}0.25个百分点，至4%至4.25%的区间。"
+    assert w._daily_news_lead_lacks_headline_anchor("美联储加息25个基点", body(content)) is missing
 
 
 def test_real_english_source_keeps_supported_translated_numbers_and_lead():
@@ -73,6 +84,9 @@ def test_real_flight_publication_date_does_not_prove_event_date_or_allow_silent_
     ("At least three people were injured.", "至少3人受伤。"),
     ("The flight was delayed for three hours.", "航班延误3小时。"),
     ("三名人员受伤。", "3位人员受伤。"),
+    ("At least 25 students were evacuated.", "至少25名学生撤离。"),
+    ("A teacher contacted police.", "一名教师联系警方。"),
+    ("The school reopened a week ago.", "学校一周前恢复开放。"),
 ])
 def test_supported_quantity_translations(evidence, claim):
     assert not w._daily_news_has_unsupported_numeric_claim(claim, source(evidence))
@@ -91,6 +105,8 @@ def test_supported_quantity_translations(evidence, claim):
     ("Three hours delayed passengers.", "3名乘客被延误。"),
     ("二十名官员受伤。", "一二十名官员受伤。"),
     ("一万名人员参加。", "一万名人员参加。"),
+    ("At least 25 students were evacuated.", "25名学生撤离。"),
+    ("A teacher contacted police.", "仅一名教师联系警方。"),
 ])
 def test_unverified_or_mismatched_quantities_are_not_accepted(evidence, claim):
     assert w._daily_news_has_unsupported_numeric_claim(claim, source(evidence))
@@ -151,6 +167,7 @@ def test_candidate_rewrites_unverified_quantity_once_and_rechecks_it(monkeypatch
     assert "unsupported_numeric_claim" in calls[1]
     assert '"9000"' in calls[1]
     assert "未得到材料支持的数量" in calls[1]
+    assert '"正文中的未通过分句": ["' in calls[1]
     if repair_valid:
         assert result.status == "success", (result.reason, result.draft)
         assert result.post.body.startswith("内容：\n" + SETTLER_LEAD)
@@ -168,4 +185,5 @@ def test_candidate_rewrites_unverified_quantity_once_and_rechecks_it(monkeypatch
         assert diagnostics["reason"] == "unsupported_numeric_claim"
         assert len(diagnostics["attempts"]) == 2
         assert all(attempt["raw_draft"]["body"] == body(invalid) for attempt in diagnostics["attempts"])
+        assert any("9000名定居者" in clause for clause in diagnostics["attempts"][0]["unsupported_numeric_clauses"])
         assert any(token[0] == "9000" for token in diagnostics["attempts"][0]["numeric"]["difference"])

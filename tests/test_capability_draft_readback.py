@@ -6,6 +6,32 @@ import pytest
 from src.storage.models import AssetInfo, Execution, Post
 
 
+@pytest.mark.parametrize('match_after,expected', [(2, (True, True)), (None, (True, False))])
+def test_save_readback_opens_fresh_list_and_waits_for_exact_draft(monkeypatch, match_after, expected):
+    from src.publish import playwright_steps as steps
+    post = Post(title='Saved title', body='Verified body')
+    page = object()
+    calls = []
+
+    def open_list(view, **kwargs):
+        assert view is page and kwargs['draft_type'] == 'image'
+        calls.append('open')
+
+    def has_title(view, title):
+        assert view is page and title == post.title
+        calls.append('check')
+        return calls.count('check') == match_after
+
+    monkeypatch.setattr(steps, '_open_platform_draft_list', open_list)
+    monkeypatch.setattr(steps, '_draft_item_exists', has_title)
+    monkeypatch.setattr(steps, '_open_draft_box', lambda *_: pytest.fail('Do not reuse the stale save page'))
+    monkeypatch.setattr(steps, '_click_draft', lambda *_: pytest.fail('Never replay the save'))
+    monkeypatch.setattr(steps.time, 'sleep', lambda seconds: None)
+
+    assert steps._open_draft_list_and_check_saved(page, post, wait_timeout_ms=2_000, headless=True) == expected
+    assert calls == ['open', 'check', 'check']
+
+
 @pytest.mark.parametrize('actual_body,image_count,success', [('完整事件正文',1,True), ('正文缺失',1,False), ('完整事件正文',0,False)])
 def test_readonly_draft_verifies_full_content_and_image_count(tmp_path, monkeypatch, actual_body, image_count, success):
     from src.publish import playwright_steps as steps

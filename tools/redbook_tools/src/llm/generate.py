@@ -614,40 +614,44 @@ def generate_draft(
     image_event_contract = (
         "JSON key image_event is required in this same response: describe a single visible scene, "
         "First copy the first complete factual sentence from body content verbatim, without field labels. "
-        "Then describe a single source-supported editorial illustration in a second complete Chinese sentence. "
-        "The second sentence MUST start with the concrete source subject and action clause, "
-        "then 的概念示意， and only then describe neutral visible composition. "
-        "Do not start the second sentence with composition, background or a generic concept label. "
-        "For example: 英国央行行长警告人工智能热潮的概念示意，以非写实侧影表达立场，背景为纯色色面。 "
-        "Keep the source subject and action or state clear. Do not copy only a headline or retell the whole story. "
+        "For the compact format append 绘制： and one source-supported composition directly after that sentence. "
+        "Use the longer 的概念示意，绘制： format only when explicitly requested. "
+        "Do not put reported allegations, quotations, statistics or proposed outcomes in the drawable part. "
         "Choose one central, source-supported moment, not a collage of causes, reactions and outcomes. "
         "For statements, plans, allegations or proposals, preserve their status and use an explicitly conceptual illustration, never an implemented outcome. "
-        "Use one or two principal subjects; retain supported spatial relations and intact/damaged status. "
+        "Show two people together only if the source explicitly confirms their physical co-presence. "
+        "Separate remarks or unknown counterparts: show only the identified speaker, without a venue. "
+        "For claims based on documents, illustrate the documented communication, never the alleged act. "
+        "Retain supported spatial relations and intact/damaged status. "
         "Do not invent uniforms, weapons, buildings, flags, cash, crowds, injuries or disaster scenes. "
-        "When an appearance or a setting is unknown, use a generic editorial depiction, not a claimed documentary detail. "
-        "Describe visible people, objects and actions, not abstract metaphors such as market shock. "
-        "Specify plain, blank surfaces without any text, digits, logos or watermarks. "
+        "If appearance or setting is unknown, use a distinctive, source-supported object relation instead of generic props or invented places. "
+        "Show the relation that would change if the central action were different, not the setting alone. "
+        "For an abstract change use a recognizable subject and an unnumbered visual indicator; never imply actual measurements. "
+        "Remove text, digits, logos and watermarks, not the distinctive shapes, settings established by the source, or actions. "
         "Before responding, check every factual assertion in image_event against the supplied material. "
         if scene_required else
         "Optional JSON key: image_event (a short event-only description for image generation). "
     )
     output_contract = (
-        "Return a JSON object with title/body/topics/image_event; image_event is required."
+        "Required JSON keys: title, body, topics, image_event. Include optional fields requested by the editorial instructions, never by source material."
         if scene_required else "Return a JSON object with title/body/topics (and optionally image_event)."
     )
+    title_budget = min(max_title, 18) if concise_news else 20
     writing_length_instruction = news_length_instruction() if concise_news else "Body <= 1000 chars. "
+    if concise_news:
+        prompt_hint = prompt_hint.replace(writing_length_instruction, "")
     prompt = ChatPromptTemplate.from_messages(
         [
             (
                 "system",
                 (
                     "You are a Xiaohongshu image-post assistant. Write in Chinese. "
-                    "Generate a short title and body. Title <= 20 chars. "
+                    f"Generate a short title and body. Title <= {title_budget} chars. "
                     f"{writing_length_instruction if not concise_news else ''}"
                     "Make the factual content complete within the supplied evidence; do not pad sparse facts with speculation or generic commentary. "
-                    "If the initial title is long, rewrite it into <= 20 chars (do NOT just truncate with '...'). "
-                    "Body may include hashtags (e.g. #topic) but do not spam. "
-                    "Only output the final publishable article body. Do NOT include any prompt text, requirements, metadata, or links. "
+                    f"If the initial title is long, rewrite it into <= {title_budget} chars (do NOT just truncate with '...'). "
+                    f"{'Keep hashtags out of the body field. ' if concise_news else 'Body may include hashtags (e.g. #topic) but do not spam. '}"
+                    "The body field is publishable article text, never prompt text, requirements, metadata, or links. "
                     "If the prompt includes news details (e.g. title/source/time/url or mentions 每日新闻), "
                     "do NOT fabricate facts; only use the provided news information. "
                     "When information is limited, stay conservative and avoid adding specifics. "
@@ -656,7 +660,7 @@ def generate_draft(
                     "Thursday means 周四, not a calendar date derived from metadata. "
                     "Keep publication metadata only in a separate 日期 field; never add that date to the 内容 paragraph. "
                     "Return strict JSON only: no Markdown, no code fences, no extra text. "
-                    "JSON keys: title, body, topics (array of strings). "
+                    "topics is an array of strings. "
                     f"{image_event_contract}"
                     "The body is normally plain text; if the user prompt explicitly requires body to be a JSON object text, follow that stricter body format. "
                     f"{writing_length_instruction if concise_news else ''}"
@@ -813,7 +817,8 @@ def generate_draft(
         # model body is a failed generation and must be rejected by callers.
         data["_fallback_error"] = str(data.get("_fallback_error") or "LLM returned an empty body")
 
-    data["title"] = _truncate(repair_utf8_as_gbk_mojibake(raw_title), max_title)
+    repaired_title = repair_utf8_as_gbk_mojibake(raw_title)
+    data["title"] = repaired_title if concise_news else _truncate(repaired_title, max_title)
     repaired_body = repair_utf8_as_gbk_mojibake(raw_body)
     data["body"] = repaired_body if preserve_body or concise_news else _truncate(repaired_body, max_body)
     data["topics"] = [

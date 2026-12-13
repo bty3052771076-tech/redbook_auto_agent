@@ -7,14 +7,15 @@ import os
 import re
 import time
 import urllib.error
-import urllib.request
 from concurrent.futures import CancelledError, FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional
+from urllib.parse import urlsplit
 
 from src.config import load_llm_configs
 from src.agent.capabilities.dispatcher import contextual_callback
@@ -55,6 +56,7 @@ from src.images.auto_image import (
     ImageGenerationAbandoned,
     NEWS_IMAGE_PROMPT_VERSION,
     MINIMAX_NEWS_IMAGE_PROMPT_VERSION,
+    NEWS_DRAWING_MARKER,
     _build_aliyun_image_prompt,
     _build_minimax_news_image_prompt,
     _news_image_fact_context,
@@ -112,7 +114,8 @@ from src.news.daily_news import (
     resolve_manual_material_times,
     daily_news_soft_preferences_enabled,
 )
-from src.storage.files import copy_assets_into_post, iter_posts, list_posts, post_dir, save_post, save_revision
+from src.storage.delivery_history import delivered_post_history
+from src.storage.files import copy_assets_into_post, iter_posts, post_dir, save_post, save_revision
 from src.storage.models import AssetInfo, Post, PostStatus, Revision, RevisionSource, now_iso
 from src.validation.rules import MAX_IMAGE_BODY, MAX_IMAGE_TITLE
 
@@ -133,7 +136,9 @@ def _daily_news_coordinator_workers() -> int:
 _URL_RE = re.compile(r"(?:https?://|www\.|//)[^\s，。；;、）)】\]]+", flags=re.IGNORECASE)
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _JAPANESE_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
-_FOREIGN_SCRIPT_RE = re.compile(r"[\u00c0-\u024f\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0e00-\u0e7f]")
+_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u00c0-\u024f\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0e00-\u0e7f\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]"
+)
 _ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z]{2,}")
 _ENGLISH_PHRASE_RE = re.compile(r"\b[A-Za-z]{3,}\b(?:\s+(?:\d{2,4}\s+)?\b[A-Za-z]{2,}\b){3,}")
 _ALLOWED_DAILY_NEWS_CONTENT_ASCII_WORDS = {
@@ -693,37 +698,72 @@ def _daily_news_source_is_multi_story(picked: Any) -> bool:
     )
 
 
+class _NewsArticleParagraphs(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.paragraphs: list[str] = []
+        self.article_paragraphs: list[str] = []
+        self.article_depth = 0
+        self.current: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "article":
+            self.article_depth += 1
+        elif tag == "p":
+            self.handle_endtag("p")
+            self.current = []
+
+    def handle_data(self, data):
+        if self.current is not None:
+            self.current.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "p" and self.current is not None:
+            text = "".join(self.current).strip()
+            if text:
+                self.paragraphs.append(text)
+                if self.article_depth:
+                    self.article_paragraphs.append(text)
+            self.current = None
+        elif tag == "article":
+            self.handle_endtag("p")
+            self.article_depth = max(0, self.article_depth - 1)
+
+
 def _fetch_original_news_excerpt(
     url: str,
     *,
     timeout_s: float = 8.0,
     max_chars: int = 1200,
+    follow_redirects: bool = True,
 ) -> str:
+    import httpx
+    from src.network import https_context
+
     url = (url or "").strip()
     if not url:
         return ""
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
-            )
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        charset = resp.headers.get_content_charset() or "utf-8"
-        raw = resp.read(600_000)
-    html = raw.decode(charset, errors="replace")
-    html = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", html)
-    html = re.sub(r"(?is)<br\s*/?>", "\n", html)
-    text = re.sub(r"(?is)<[^>]+>", " ", html)
-    text = unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
-    text = _clean_original_news_text(text)
-    if len(text) > max_chars:
-        text = text[:max_chars].rstrip()
-    return text
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"}
+    try:
+        with httpx.Client(verify=https_context(), trust_env=True, timeout=timeout_s, follow_redirects=follow_redirects) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                resp.raise_for_status()
+                if resp.url.host == "news.google.com":
+                    return ""
+                charset = resp.encoding or "utf-8"
+                raw = bytearray()
+                for block in resp.iter_bytes(chunk_size=32_768):
+                    raw.extend(block[:600_000 - len(raw)])
+                    if len(raw) == 600_000:
+                        break
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise OSError(f"news article request failed: {type(exc).__name__}") from exc
+    parser = _NewsArticleParagraphs()
+    parser.feed(raw.decode(charset, errors="replace"))
+    parser.close()
+    paragraphs = map(_clean_original_news_text, parser.article_paragraphs or parser.paragraphs)
+    return "\n".join(filter(None, paragraphs))[:max_chars].rstrip()
 
 
 def _strip_news_site_suffixes(text: str) -> str:
@@ -836,7 +876,7 @@ def _clean_original_news_text(text: str) -> str:
     return cleaned.strip()
 
 
-def _enrich_daily_news_item(picked):
+def _enrich_daily_news_item(picked, *, direct_only=False):
     meta = {
         "source_lookup": {
             "needed": False,
@@ -858,6 +898,7 @@ def _enrich_daily_news_item(picked):
             picked.url,
             timeout_s=_source_lookup_timeout_s(),
             max_chars=_source_lookup_max_chars(),
+            **({"follow_redirects": False} if direct_only else {}),
         )
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         meta["source_lookup"]["error"] = str(exc)
@@ -1067,6 +1108,9 @@ def _focus_daily_news_item(picked) -> tuple[Any, dict[str, Any]]:
     title_lines = _daily_news_semicolon_roundup_lines(title)
     title_story = title_lines[0] if title_lines else ""
     focus_context = title_story or title
+    feed_text, marker, original = (content.partition("原文摘录：")
+                                    if not title_story and not _daily_news_source_is_multi_story(picked)
+                                    else (content, "", ""))
 
     focused_description, desc_changed, desc_story = _focus_daily_news_multistory_text(
         description,
@@ -1074,10 +1118,12 @@ def _focus_daily_news_item(picked) -> tuple[Any, dict[str, Any]]:
         allow_semicolon_roundup=bool(title_story),
     )
     focused_content, content_changed, content_story = _focus_daily_news_multistory_text(
-        content,
+        feed_text,
         context=f"{focus_context} {focused_description or description}",
         allow_semicolon_roundup=bool(title_story),
     )
+    if marker:
+        focused_content = "\n".join(filter(None, (focused_content, marker + original)))
     selected_story = title_story or desc_story or content_story
 
     meta: dict[str, Any] = {
@@ -1165,6 +1211,7 @@ def _prefetch_daily_news_context(
     picks: list[Any],
     *,
     progress_callback: DailyNewsProgressCallback | None = None,
+    verify_direct: bool = False,
 ) -> dict[int, tuple[Any, dict[str, Any], dict[str, Any], Any]]:
     """Fetch source context with bounded concurrency while preserving order."""
     if not picks:
@@ -1177,9 +1224,10 @@ def _prefetch_daily_news_context(
 
     def prepare(index: int, candidate: Any):
         lookup_started = time.perf_counter()
-        if _daily_news_context_is_incomplete(candidate):
+        if verify_direct or _daily_news_context_is_incomplete(candidate):
             with request_budget.slot(timeout=30.0):
-                enriched, lookup_meta = _enrich_daily_news_item(candidate)
+                enriched, lookup_meta = (_enrich_daily_news_item(candidate, direct_only=True) if verify_direct
+                                         else _enrich_daily_news_item(candidate))
         else:
             enriched = candidate
             lookup_meta = {"source_lookup": {"needed": False, "ok": False,
@@ -1836,14 +1884,14 @@ def _preferred_image_hint(post: Post, fallback: str) -> str:
     return fallback
 
 
-def _refreshed_daily_news_image_hint(post: Post, fallback: str) -> str:
+def _refreshed_daily_news_image_hint(post: Post, fallback: str, *, alternate: str | None = None) -> str:
     """Keep the accepted event anchored to the draft's language and facts."""
     news_meta = (post.platform or {}).get("news") or {}
     if not isinstance(news_meta, dict):
-        return _preferred_image_hint(post, fallback)
+        return "" if alternate is not None else _preferred_image_hint(post, fallback)
     picked_payload = news_meta.get("picked")
     if not isinstance(picked_payload, dict):
-        return _preferred_image_hint(post, fallback)
+        return "" if alternate is not None else _preferred_image_hint(post, fallback)
 
     class _PickedSource:
         title = str(picked_payload.get("title") or "")
@@ -1851,7 +1899,7 @@ def _refreshed_daily_news_image_hint(post: Post, fallback: str) -> str:
         content = str(picked_payload.get("content") or "")
 
     return _normalize_daily_news_image_event(
-        _preferred_image_hint(post, fallback),
+        _preferred_image_hint(post, fallback) if alternate is None else alternate,
         picked=_PickedSource(),
         title=_preferred_image_title(post, post.title),
         body=post.body,
@@ -1917,19 +1965,30 @@ def _daily_news_comment_is_generic(comment: str, *, include_waiting: bool = True
         return True
     if not include_waiting:
         return False
-    waiting = re.search(
+    return bool(re.search(
+        r"(?:还|尚|仍)(?:不能|无法).{0,8}(?:判断|确认|下结论|断定|确定|定论|评估)|"
+        r"(?:^|[，,；;])(?:但|也|亦)?(?:不能|无法)(?:据此|就此)(?:认定|断定|判断|确认)[^。！？!?]{0,40}[。！？!?]*$|"
+        r"(?:还|尚|仍)未(?:明晰|明确|披露|公布)[，,][^。！？!?]{0,25}难以从(?:已)?公开"
+        r"(?:信息|材料|资料).{0,5}(?:辨认|判断|确认|厘清)[。！？!?]*$|"
+        r"(?:还|尚|仍)未确定(?:能否|是否)(?:生效|实施|落地|见效)[。！？!?]*$|"
         r"需要进一步查看|有待(?:进一步|持续|后续)?(?:观察|公布|确认|验证)|"
-        r"仍(?:需|待|要)(?!依靠|通过).{0,18}(?:观察|判断|确认|明确|公布|验证)|"
-        r"(?:后续|最终|具体|实际).{0,12}(?:尚待|有待|待后续)|能否.{0,16}取决于",
+        r"(?:不应|不宜|不得|不能|不可)(?:被)?(?:扩大|夸大|直接|简单)?(?:表述|描述|改写|写)为|"
+        r"(?:需要|仍需|还要|必须)(?:等|等待|看|结合)?(?:更多|进一步|后续).{0,10}(?:信息|材料|数据|细节)|"
+        r"仍(?:需|待|要)(?!依靠|通过)[^，。；]{0,15}(?:观察|判断|确认|明确|公布|验证)|"
+        r"(?:还|仍)需要?补充(?:更多|进一步|后续)(?:信息|材料|数据)|"
+        r"(?:后续|最终|具体|实际).{0,12}(?:尚待|有待|待后续)|"
+        r"(?:影响|效果|成效|福利|优惠)能否.{0,12}(?:取决于|关键在于)|"
+        r"(?:影响|效果|成效|成果)(?:仍|还)?取决于(?:落实|执行|落地|谈判进展|.{0,8}能否接触到相关内容)[。！？!?；;]*$|"
+        r"(?:取决于|有赖于)(?:后续|具体|相关)?(?:谈判|协商|会谈)(?:的?(?:内容|进展|结果)[。！？!?；;]*$|"
+        r"能否(?:达成|形成)(?:具体|实质性)?(?:安排|成果|共识)(?=[，,。！？!?；;]|$))|"
+        r"(?:仍|还)需(?:要)?关注(?:规则边界|执行细节|实际效果|具体落实)(?:是否(?:清晰|明确|到位|有效))?[。！？!?；;]*$|"
+        r"(?:应|须|需要)(?:进一步)?(?:说明|交代)(?:后续|具体)?"
+        r"(?:处置进展|(?:工作|交流)范围|是否推进(?:审议)?|如何落实保护(?:平民)?(?:的处置)?)(?=[，,。！？!?；;]|$)|"
+        r"(?:关键|重点)在于.{0,16}(?:按计划推进|落实到具体环节)|"
+        r"是否值得.{0,6}关键在于.{0,16}能否|应回应(?:这些)?实际需要|"
+        r"(?:后续|接下来)(?:可|更|仍|还|需|要|值得)*(?:重点)?(?:看|关注|观察)",
         text,
-    )
-    judgment = re.search(
-        r"增加|降低|减少|提高|加重|挤压|削弱|改善|扩大|缩小|限制|损害|侵害|"
-        r"保障|保护|维护|不应|不能|不该|应当|必须|不等于|不可|有利于|"
-        r"权利|权益|公平|安全|隐私|成本|负担|尊严|公信力|可控|自主|责任|关系到",
-        text,
-    )
-    return bool(waiting and not judgment)
+    ))
 
 
 _HUMANITARIAN_COMMENT_MARKERS = (
@@ -1940,6 +1999,22 @@ _HUMANITARIAN_COMMENT_MARKERS = (
     "民生危机",
     "冲突地区",
 )
+
+
+def _daily_news_comment_issue(comment: str, content: str) -> str:
+    if not comment:
+        return "comment_missing"
+    if _daily_news_comment_is_generic(comment):
+        return "comment_generic"
+    # A pledge of profits does not cover gross receipts.
+    if "利润" in content and not re.search(r"收入|营收|销售额", content):
+        for clause in re.split(r"[，。；！？]", comment):
+            if not re.search(r"并非|不是|不等于|不代表|不意味着|没有|未将", clause) and re.search(
+                r"(?:全部|所有|全额)(?:销售)?(?:收入|营收|销售额)(?:将|都)?(?:捐|用于|归入|交给)|"
+                r"(?:收入|营收|销售额)(?:将)?(?:全部|全额|全数)(?:捐|用于|归入|交给)", clause
+            ):
+                return "comment_overclaim"
+    return ""
 
 
 def _daily_news_comment_is_unsupported(comment: str, picked, content: str = "") -> bool:
@@ -1961,42 +2036,8 @@ def _daily_news_comment_is_unsupported(comment: str, picked, content: str = "") 
     return sum(1 for marker in support_markers if marker in raw) < 2
 
 
-def _daily_news_safe_fact_comment(picked, content: str = "") -> str:
-    raw = " ".join(
-        str(part or "")
-        for part in (
-            getattr(picked, "title", ""),
-            getattr(picked, "description", ""),
-            getattr(picked, "content", ""),
-            content,
-        )
-    )
-    if any(marker in raw for marker in ("谈判", "会谈", "部长级")):
-        return (
-            "这类谈判或会谈新闻的看点在于各方能否形成可核验的正式结果。"
-            "当前公开信息主要是参会和议题表述，判断实际影响还要看后续声明、协议文本和执行进展。"
-        )
-    return ""
-
-
-def _daily_news_minimal_fact_comment(picked, content: str, subject: str) -> str:
-    """Provide a source-bound evaluation when a generated draft omits one."""
-    subject_text = _normalize_news_summary(subject, limit=42).strip("。！？!？ ")
-    if not subject_text or subject_text.startswith("一项"):
-        subject_text = _normalize_news_summary(
-            getattr(picked, "title", "") or getattr(picked, "description", ""),
-            limit=42,
-        ).strip("。！？!？ ")
-    if subject_text:
-        return (
-            f"围绕{subject_text}的实际影响，仍需结合后续公开的执行细节和可核验反馈判断。"
-            "现有材料已披露的事实应与尚未确认的推测区分开来。"
-        )
-    return "现有材料已披露的事实应与尚未确认的推测区分开来，后续影响仍需以可核验信息判断。"
-
-
 def _daily_news_context_text(picked, content: str = "") -> str:
-    return " ".join(
+    return "\n".join(
         str(part or "")
         for part in (
             getattr(picked, "title", ""),
@@ -2013,6 +2054,9 @@ class _DailyNewsNumericClaimError(ValueError):
 
 def _daily_news_numeric_value(value: str) -> str | None:
     value = value.lower().strip()
+    if re.fullmatch(r"\d{1,14}(?:\.\d{1,8})?[万亿]", value):
+        from decimal import Decimal
+        value = format(Decimal(value[:-1]) * (10000 if value[-1] == "万" else 100000000), "f")
     if re.fullmatch(r"\d+(?:\.\d+)?", value):
         integer, _, fraction = value.partition(".")
         return (integer.lstrip("0") or "0") + ("." + fraction.rstrip("0") if fraction.rstrip("0") else "")
@@ -2058,20 +2102,25 @@ def _daily_news_calendar_claims(text: str) -> tuple[set[tuple[str | None, str, s
     ), 1):
         months.update(dict.fromkeys(aliases.split(), index))
     month = rf"(?P<month>{'|'.join(months)})\.?"
-    day = r"(?P<day>\d+)(?P<ordinal>st|nd|rd|th)?"
+    day = r"(?P<day>\d{1,2})(?P<ordinal>st|nd|rd|th)?"
     patterns = (
         r"(?<![\d.])(?:(?P<year>\d+)年)?(?P<month>\d+)月(?P<day>\d+)日",
         rf"\b{month}\s+{day}(?:\s*,\s*(?P<year>\d{{4}})|\s+(?P<plain_year>\d{{4}}))?(?!\w)",
         rf"(?<![\w.,-]){day}\s+{month}(?:\s+(?P<year>\d{{4}}))?(?!\w)",
     )
 
-    def record(match, year: int | None, month_value: int | None = None, day_value: int | None = None, invalid: bool = False, annual_comparison: bool = False):
+    def record(match, year: int | None, month_value: int | None = None, day_value: int | None = None,
+               invalid: bool = False, annual_comparison: bool = False, *, through=None, period=""):
         start, end = match.span()
+        if through:
+            end = through[0].end()
         if any(start < right and end > left for left, right in spans):
             return
         spans.append((start, end))
         masked[start:end] = "|" * (end - start)
         clause = re.split(r"[.!?。！？;；\n]", text[:start])[-1].lower()
+        if through:
+            clause = re.sub(r"\b(?:from|between)\s*$", "", clause)
         if annual_comparison:
             clause = re.sub(r"(?:超过|多于|不足|少于|高于|低于)\s*$", "", clause)
         invalid = invalid or bool(re.search(
@@ -2083,16 +2132,27 @@ def _daily_news_calendar_claims(text: str) -> tuple[set[tuple[str | None, str, s
         if invalid:
             claims.add((None, "calendar", "unknown"))
             return
+        if period:
+            claims.add((f"{year}-{month_value}" if month_value is not None else str(year), period, "exact"))
+            return
         if month_value is not None:
             try:
-                datetime(year if year is not None else 2000, month_value, day_value)
+                value = datetime(year if year is not None else 2000, month_value, day_value)
+                if through:
+                    stop = datetime(*through[1:4])
+                    if stop < value:
+                        raise ValueError("calendar interval is reversed")
             except (ValueError, TypeError):
                 claims.add((None, "calendar", "unknown"))
+                return
+            if through:
+                claims.add((f"{value.date()}..{stop.date()}", "calendar_range", "exact"))
                 return
             claims.add((f"{month_value}-{day_value}", "month_day", "exact"))
             if year is not None:
                 # This whole-date token prevents combining a year with another date.
                 claims.add((f"{year}-{month_value}-{day_value}", "calendar_date", "exact"))
+                claims.add((f"{year}-{month_value}", "calendar_month", "exact"))
         if year is not None:
             claims.add((str(year), "calendar_year", "exact"))
 
@@ -2102,7 +2162,10 @@ def _daily_news_calendar_claims(text: str) -> tuple[set[tuple[str | None, str, s
         masked[match.start():match.end()] = "|" * len(match.group())
 
     matches = [match for pattern in patterns for match in re.finditer(pattern, text, re.IGNORECASE)]
+    dates = []
     for match in sorted(matches, key=lambda item: (item.start(), -len(item.group()))):
+        if dates and match.start() < dates[-1][0].end():
+            continue
         fields = match.groupdict()
         year_text = fields.get("year") or fields.get("plain_year")
         year = int(year_text) if year_text else None
@@ -2112,11 +2175,56 @@ def _daily_news_calendar_claims(text: str) -> tuple[set[tuple[str | None, str, s
         day_value = int(match["day"])
         ordinal = fields.get("ordinal")
         expected_ordinal = "th" if 10 <= day_value % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(day_value % 10, "th")
-        record(match, year, month_value, day_value, invalid=bool(
+        invalid = bool(
             (year_text and (len(year_text) != 4 or year == 0))
             or (ordinal and ordinal.lower() != expected_ordinal)
             or (year_text and "ordinal" in fields and re.match(r"[\w%-]|\.\d", text[match.end():]))
-        ))
+        )
+        dates.append((match, year, month_value, day_value, invalid))
+
+    for index, (match, year, month_value, day_value, invalid) in enumerate(dates):
+        following = dates[index + 1] if index + 1 < len(dates) else None
+        if following and year and following[1]:
+            connector = text[match.end():following[0].start()].strip().lower()
+            before = text[:match.start()].rstrip().lower()
+            if (connector in {"至", "到", "—", "–"}
+                    or connector == "and" and re.search(r"\bbetween$", before)
+                    or connector == "to" and re.search(r"\bfrom$", before)):
+                record(match, year, month_value, day_value, invalid=invalid or following[4], through=following)
+                continue
+        record(match, year, month_value, day_value, invalid=invalid)
+
+    for match in re.finditer(
+        r"截至(?P<cn>(?:19|20)\d{2})年的(?:一|1)年|\bthe year to (?P<en>(?:19|20)\d{2})(?![\w%-]|\.\d)", text, re.I,
+    ):
+        record(match, int(match["cn"] or match["en"]), period="year_to")
+    for match in re.finditer(
+        r"\b(?:in|over|during) the (?:last|past) year\b(?!\s+(?:of|before|after|ending)\b)"
+        r"|过去(?:一|1)年(?![半多余])", text, re.I,
+    ):
+        record(match, 1, period="trailing_year")
+    for match in re.finditer(r"(?<!\d)(?P<year>(?:19|20)\d{2})年(?P<month>0?[1-9]|1[0-2])月", text):
+        record(match, int(match["year"]), int(match["month"]), period="calendar_month")
+    for match in re.finditer(rf"\b{month}\s+(?P<year>(?:19|20)\d{{2}})(?![\w%-]|\.\d)", text, re.I):
+        range_end = re.search(r"\b(?:between|from)\s+[a-z]{3,9}\.?\s+\d{4}\s+(?:and|to)\s*$", text[:match.start()], re.I)
+        record(match, int(match["year"]), months[match["month"].lower()], invalid=bool(range_end), period="calendar_month")
+    for match in re.finditer(
+        rf"(?<![\d.])(?:(?P<cn_year>(?:19|20)\d{{2}})年)?(?P<cn_month>0?[1-9]|1[0-2])月(?:底|末)"
+        rf"|\bend of\s+{month}\b(?:\s+(?P<en_year>(?:19|20)\d{{2}})\b)?", text, re.I,
+    ):
+        year = match["cn_year"] or match["en_year"]
+        month_value = int(match["cn_month"]) if match["cn_month"] else months[match["month"].lower()]
+        record(match, int(year) if year else month_value, month_value if year else None, period="calendar_month_end")
+
+    # A month on the calendar is not an elapsed count of months. Require a
+    # temporal preposition for English names (notably the modal verb "may").
+    for match in re.finditer(
+        rf"(?<![\d.])(?P<cn>0?[1-9]|1[0-2])月(?![底末\d])"
+        rf"|\b(?:in|during|since|through|from|to(?!\s+march\b))\s+(?=(?-i:[A-Z])){month}\b(?!\s+\d)", text, re.I,
+    ):
+        value = int(match["cn"]) if match["cn"] else months[match["month"].lower()]
+        relative = re.search(r"(?:去年|今年|明年|前年|上年|次年)\s*$", text[:match.start()]) if match["cn"] else None
+        record(match, value, period=relative[0].strip() + "_month" if relative else "month_of_year")
 
     for match in re.finditer(r"(?<![\d.])(?P<year>\d{4})年(?![\d余多])", text):
         prefix = text[:match.start()]
@@ -2133,7 +2241,7 @@ def _daily_news_calendar_claims(text: str) -> tuple[set[tuple[str | None, str, s
     # Never treat a four-digit amount, duration or hyphenated count as a year.
     for match in re.finditer(
         r"\b(?P<year>(?:19|20)\d{2})\s+(?:investigation|murder|election|attack|incident|"
-        r"report|trial|verdict|agreement|treaty|protest|lawsuit|case|budget|season|edition)\b",
+        r"report|trial|verdict|agreement|treaty|protest|lawsuit|case|budget|season|edition|bestseller|novel)\b",
         text, re.IGNORECASE,
     ):
         record(match, int(match["year"]), invalid=bool(re.search(
@@ -2153,6 +2261,11 @@ _DAILY_NEWS_PERSON_ROLES = {
     "person": (("person", "persons", "people"), ("人员", "人士")),
     "businessperson": (("businessman", "businesswoman", "businessperson", "businesspeople"), ("商人",)),
     "intruder": (("intruder", "intruders"), ("入侵者", "闯入者")),
+    "teacher": (("teacher", "teachers"), ("教师", "老师")),
+    "teaching_assistant": (("educational assistant", "educational assistants", "teaching assistant", "teaching assistants"), ("教育助理", "教学助理", "助教")),
+    "carpenter": (("carpenter", "carpenters"), ("木匠", "木工")),
+    "student": (("student", "students"), ("学生",)),
+    "expert": (("expert", "experts"), ("专家",)),
 }
 
 
@@ -2161,7 +2274,8 @@ def _daily_news_person_claims(text: str) -> tuple[set[tuple[str | None, str, str
     claims: set[tuple[str | None, str, str]] = set()
     masked = list(text)
     spans: list[tuple[int, int]] = []
-    english = {word: role for role, (words, _) in _DAILY_NEWS_PERSON_ROLES.items() for word in words if word not in {"astronauts", "pilots", "commanders", "women", "men", "officers", "officials", "passengers", "persons", "people"}}
+    english = {word: role for role, (words, _) in _DAILY_NEWS_PERSON_ROLES.items() for word in words
+               if not word.endswith("s") and word not in {"women", "men", "people", "businesspeople"}}
     chinese = {word: role for role, (_, words) in _DAILY_NEWS_PERSON_ROLES.items() for word in words}
     cn_roles = "|".join(sorted(chinese, key=len, reverse=True))
     # Gender words before a profession are modifiers, not the head role.
@@ -2169,11 +2283,11 @@ def _daily_news_person_claims(text: str) -> tuple[set[tuple[str | None, str, str
     ranks = dict(zip("first second third fourth fifth sixth seventh eighth ninth tenth".split(), range(1, 11)))
     number = r"(?:\d+|[零〇一二两三四五六七八九十百千万亿]+)"
     excluded = r"few|many|several|hundred|thousand|million|billion|dozen|pair|couple|group|team|and|or|of|to|for|was|were|is|are|one|two|three|first|second|third"
-    adjective = rf"(?!(?:{excluded}|{'|'.join(english)})\b)[a-z]+\s+"
+    adjective = rf"(?:(?!(?:{excluded}|{'|'.join(english)})\b)[a-z]+|\d{{1,3}}-year-old)\s+"
     patterns = (
         ("ordinal", rf"(?:第(?P<rank>{number})(?:名|位|人)|(?P<first>首[位名]))(?P<description>[\u4e00-\u9fff]{{0,28}}?)(?P<role>{cn_roles})"),
         ("ordinal", rf"\b(?P<rank>{'|'.join(ranks)})\s+(?P<description>(?:{adjective}){{0,3}})(?P<role>{'|'.join(english)})(?!\w)"),
-        ("mention", rf"(?<![\d第零〇一二两三四五六七八九十百千万亿])一[名位](?P<description>[\u4e00-\u9fff]{{0,12}}?)(?P<role>{cn_roles})"),
+        ("mention", rf"(?<![\d第零〇一二两三四五六七八九十百千万亿])一[名位](?P<description>[\u4e00-\u9fff]{{0,22}}?)(?P<role>{cn_roles})"),
         ("mention", rf"\b(?P<article>a|an|another|one|1)\s+(?P<description>(?:{adjective}){{0,3}})(?P<role>{'|'.join(english)})(?!\w)"),
     )
     for kind, pattern in patterns:
@@ -2227,29 +2341,122 @@ def _daily_news_numeric_claims(text: str) -> set[tuple[str | None, str, str]]:
     claims, quantity_text = _daily_news_calendar_claims(text or "")
     person_claims, quantity_text = _daily_news_person_claims(quantity_text)
     claims.update(person_claims)
+    if re.search(r"来自|源自|出自|\bfrom\b", quantity_text, re.I):
+        verb = r"(?:came|comes?|originated?|were|are)"
+        dominant = r"(?:mostly|mainly|largely|primarily|predominantly)"
+        for region, english in (("美国", r"United States|U\.?S\.?(?:A\.?)?"), ("英国", r"United Kingdom|U\.?K\.?|Britain"),
+                                ("加拿大", "Canada"), ("中国", "China"), ("澳大利亚", "Australia")):
+            chinese = rf"(?<!非)(?<!不)(?:主要|大多|多数|大部分|多)(?:都)?(?:来自|源自|出自){region}(?!\w)"
+            origin = rf"from\s+(?:the\s+)?(?:{english})(?!\w)"
+            pattern = (rf"\b(?:{dominant}\s+(?:{verb}\s+)?|{verb}\s+{dominant}\s+|"
+                       rf"(?:most|(?:the |a )?majority of)\b[^,.;!?\n]{{0,70}}?{verb}\s+){origin}")
+            if re.search(chinese, quantity_text) or any(
+                not re.search(r"\b(?:not|never)\s*$", quantity_text[:m.start()], re.I)
+                and not re.search(r"\b(?:not|never)\b", m.group(), re.I)
+                for m in re.finditer(pattern, quantity_text, re.I)
+            ) or any(
+                50 < float(m["ratio"]) <= 100 and not re.search(
+                    r"\b(?:not|never|up to|at most|less than|about|nearly|around)\s*$", quantity_text[:m.start()], re.I)
+                and not re.search(r"\b(?:not|never)\b", m.group(), re.I)
+                for m in re.finditer(
+                    rf"(?<![\d.])(?P<ratio>\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\b[^,.;!?\n]{{1,65}}?\b{verb}\s+{origin}",
+                    quantity_text, re.I,
+                )
+            ):
+                claims.add((region, "dominant_origin", "exact"))
     # An indefinite article identifies a singular item, not a newly asserted count.
     for noun, english, chinese in (
         ("campaign", r"campaign", r"(?:公众|公共)?(?:意识|宣传|推广|募捐)?活动"),
         ("plan", r"plan", r"计划"),
         ("project", r"project", r"项目"),
         ("agreement", r"agreement", r"协议"),
+        ("commitment", r"commitment", r"(?:关键|重要)?承诺"),
+        ("resolution", r"resolution(?!\s+(?:to|of)\b)", r"决议"),
+        ("spending_package", r"spending package", r"支出方案"),
+        ("funding_stopgap", r"stopgap(?: funding)? (?:bill|measure)", r"临时拨款(?:法)?案"),
+        ("bill", r"bill", r"(?:[\u4e00-\u9fff]{1,24}?的)?(?:草案|法案)"),
     ):
         pattern = (rf"\b(?:a|an)\s+(?:[a-z-]+\s+){{0,4}}{english}\b|"
                    rf"(?<![这那第\d零〇一二两三四五六七八九十百千万亿])一[项个]{chinese}")
         def mention(match, noun=noun):
+            if re.search(r"(?:仅|只|只有|恰好|总计|总共|共有|至少|约|最多)(?:通过|批准|启动|公布|签署)?\s*$",
+                         quantity_text[:match.start()]):
+                return match.group()
             claims.add((noun, "item_mention", "singular"))
             return "|" * len(match.group())
         quantity_text = re.sub(pattern, mention, quantity_text, flags=re.I)
     if re.search(r"\bofficial\s+(?:says|said|states|stated|tells|told)\b", quantity_text, re.I):
         claims.add(("officer", "person_mention", "singular"))
+    if re.search(r"\bthe (?:previous|preceding) year\b|前一年", quantity_text, re.I):
+        claims.add(("prior_year", "relative_period", "exact"))
+        quantity_text = quantity_text.replace("前一年", "|||")
+    if re.search(r"\bfinal year\b|最后一年", quantity_text, re.I):
+        claims.add(("final_year", "relative_period", "exact"))
+        quantity_text = quantity_text.replace("最后一年", "||||")
+    # A superlative ranks the exchange; it does not assert a total count.
+    if re.search(r"\bthe (?:largest|biggest) (?:prisoner )?(?:exchange|swap)\b|(?:规模)?最大的(?:一次)?(?:交换|换俘)", quantity_text, re.I):
+        claims.add(("exchange", "rank", "largest"))
+        quantity_text = re.sub(r"最大的一次(?=交换|换俘)", "最大的", quantity_text)
     qualifiers = {
         "超过": "gt", "逾": "gt", "多于": "gt", "more than": "gt", "over": "gt", "余": "gt", "多": "gt",
         "至少": "gte", "at least": "gte", "约": "approx", "大约": "approx", "近": "approx", "接近": "approx", "将近": "approx",
         "about": "approx", "around": "approx", "nearly": "approx", "almost": "approx", "approximately": "approx", "roughly": "approx",
-        "不足": "lt", "少于": "lt", "less than": "lt", "under": "lt", "最多": "lte", "at most": "lte",
+        "不足": "lt", "少于": "lt", "less than": "lt", "under": "lt", "最多": "lte", "at most": "lte", "up to": "lte",
     }
     unit_aliases = {"名": "person", "人": "person", "位": "person", "％": "%", "个月": "月"}
-    number = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿]+)"
+    unit_aliases.update(dict.fromkeys(("名女生", "名女孩", "名女童"), "girl"))
+    unit_aliases.update(dict.fromkeys(("名男生", "名男孩", "名男童"), "boy"))
+    unit_aliases.update(dict.fromkeys(("名儿童", "名孩子", "名小孩"), "child"))
+    unit_aliases.update(dict.fromkeys(("个议席", "个席位", "议席", "席位", "席"), "seat"))
+    unit_aliases.update(dict.fromkeys((
+        "个平台", "个受禁平台", "个受限平台", "个社交媒体平台", "个受禁社交媒体平台", "个受禁社交平台", "个受禁网站",
+    ), "platform"))
+    unit_aliases["个百分点"] = "percentage_point"
+    unit_aliases.update({"座城镇": "town", "个城镇": "town", "项节日期间停火": "ceasefire", "项停火": "ceasefire"})
+    account_denominator = re.compile(
+        r"\s*(?:的(?:受访)?(?:儿童|孩子|未成年人|用户)?(?:账号|账户)"
+        r"|of\s+(?:(?:the|all|children's|users'|social media)\s+)*accounts?\b)", re.I,
+    )
+    quantity_text = re.sub(r"(?<![\d.,，])\d{1,3}(?:[,，]\d{3})+(?!\d|[,，]\d)",
+                           lambda m: re.sub("[,，]", "", m[0]), quantity_text)
+    number = r"(?:\d+(?:\.\d+)?[万亿]?|[零〇一二两三四五六七八九十百千万亿]+)"
+    # A rate interval supports neither endpoint as a standalone rate.
+    decimal = r"\d+(?:\.\d+)?"
+    rate_range = (
+        rf"(?<![\d.,-])(?P<between>\bbetween\s+)?(?P<low>{decimal})\s*(?P<low_mark>[%％]|\bpercent\b)?\s*"
+        rf"(?P<separator>[–—~～-]|至|到|\bto\b|\band\b)\s*(?P<high>{decimal})\s*(?:[%％]|\bpercent\b)"
+    )
+    def record_rate_range(match):
+        separator = match["separator"].lower()
+        prefix = quantity_text[:match.start()]
+        if bool(match["between"]) != (separator == "and") or (
+            separator in {"to", "到", "至"}
+            and not re.search(r"(?:\brange\b|区间|范围)[^。；.;!?\n]{0,16}$", prefix, re.I)
+            and not re.match(r"\s*(?:的\s*)?(?:区间|范围)", quantity_text[match.end():])
+            and not (separator in {"至", "到"} and match["low_mark"] and re.search(
+                rf"(?:利率|费率|收益率)(?:上调|下调|调整?)(?:{decimal}个百分点)?(?:至|到)\s*$", prefix,
+            ))
+        ):
+            return match.group()
+        low, high = (_daily_news_numeric_value(match[key]) for key in ("low", "high"))
+        bound = re.search(r"(?:约|大约|接近|\babout|\baround|\broughly)\s*$", prefix, re.I)
+        value = f"{low}/{high}" if float(low) <= float(high) else None
+        claims.add((value, "percentage_range", "approx" if bound else "exact"))
+        return "|" * len(match.group())
+    quantity_text = re.sub(rate_range, record_rate_range, quantity_text, flags=re.I)
+    # Keep a seat count tied to its chamber total, not two interchangeable counts.
+    for seat_partition in (
+        r"(?<![\d.])(?P<total>\d+)\s*(?:个)?(?:议席|席位|席)\s*(?:之)?中(?:的|占有?|拥?有)?\s*(?P<part>\d+)\s*(?:个)?(?:议席|席位|席)",
+        r"(?<![\w.,-])(?P<part>\d+)\s+(?:out of|of)\s+(?:the\s+)?(?P<total>\d+)\s+(?:(?:parliamentary|legislative|council)\s+)?seats?\b",
+    ):
+        def record_partition(match):
+            part, total = int(match["part"]), int(match["total"])
+            qualified = re.search(r"(?:约|近|至少|超过|不足|最多|\b(?:about|around|at least|at most|over|under))\s*$",
+                                  quantity_text[:match.start()], re.I)
+            value = f"{part}/{total}" if 0 <= part <= total and total and not qualified else None
+            claims.add((value, "seat_partition", "exact" if value is not None else "unknown"))
+            return "|" * len(match.group())
+        quantity_text = re.sub(seat_partition, record_partition, quantity_text, flags=re.I)
     # Anniversaries are event ordinals, not weeks or elapsed-year assertions.
     anniversary_pattern = rf"(?P<cn>{number})周年|\b(?P<en>\d+)(?P<ordinal>st|nd|rd|th)\s+anniversary\b"
     def anniversary_claim(match):
@@ -2273,17 +2480,27 @@ def _daily_news_numeric_claims(text: str) -> set[tuple[str | None, str, str]]:
         r'\b(?P<en>hundreds|thousands)(?:\s+of\s+(?:people|persons|civilians|soldiers)\b|(?=\s+(?:(?:have|had|has)\s+been\s+|(?:were|are|were being)\s+)?(?:evacuated|injured|killed|displaced|gathered|marched|protested)\b))|数(?P<cn>百|千)(?:名|人|位)',
         coarse_person_claim, quantity_text, flags=re.IGNORECASE,
     )
-    compact = re.sub(r"\s+", "", quantity_text)
+    # The English pass below owns qualified percentages. Parsing the bare
+    # digits again in the Chinese pass would also authorize an exact number.
+    english_bounds = "|".join(word for word in qualifiers if word.isascii())
+    compact = re.sub(rf"\b(?:{english_bounds})\s+\d+(?:\.\d+)?\s*%", "|", quantity_text, flags=re.I)
+    compact = re.sub(r"\s+", "", compact)
     # Demonstratives refer back to the event, not an exact item total.
     compact = re.sub(r"([这那])一(?=[项个]|时间点)", r"\1|", compact)
-    compact = compact.replace('统一日', '统|日')
+    compact = re.sub(r"一席(?=话|之地)", "||", compact)
+    compact = compact.replace('统一日', '统|日').replace("四分之一个百分点", "0.25个百分点")
     pattern = (
         rf"(?P<bound>超过|多于|至少|大约|不足|少于|最多|接近|将近|逾|约|近)?(?P<value>{number})"
-        r"(?P<suffix>余|多)?(?P<unit>分钟|小时|个月|天|周|月|年|日|个|名|人|位|项|次|%|％)"
+        rf"(?P<suffix>余|多)?(?P<unit>名(?:(?:未满|不满)(?P<under>\d{{1,2}})岁|(?P<age>\d{{1,2}})岁以下)的?(?:儿童|孩子|小孩)|"
+        rf"{'|'.join(sorted(unit_aliases, key=len, reverse=True))}|分钟|小时|天|周|月|年|日|个|项|次|%)"
     )
     for match in re.finditer(pattern, compact):
         bound = match["bound"] or match["suffix"] or ""
-        claims.add((_daily_news_numeric_value(match["value"]), unit_aliases.get(match["unit"], match["unit"]), qualifiers.get(bound, "exact")))
+        age = match["under"] or match["age"]
+        unit = f"child_under_{int(age)}" if age else unit_aliases.get(match["unit"], match["unit"])
+        if unit == "%" and account_denominator.match(compact, match.end()):
+            unit = "account_share"
+        claims.add((_daily_news_numeric_value(match["value"]), unit, qualifiers.get(bound, "exact")))
     # Clock times must match as a whole, not as scattered digits.
     for clock in re.finditer(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", compact):
         claims.add((f"{int(clock[1])}:{clock[2]}", "clock", "exact"))
@@ -2293,9 +2510,15 @@ def _daily_news_numeric_claims(text: str) -> set[tuple[str | None, str, str]]:
     units = {
         "people": "person", "persons": "person", "person": "person", "officials": "person", "settlers": "person",
         "passengers": "person", "workers": "person", "soldiers": "person", "civilians": "person",
+        "children": "child", "child": "child", "kids": "child", "kid": "child",
         "minutes": "分钟", "minute": "分钟", "hours": "小时", "hour": "小时", "days": "天", "day": "天",
         "weeks": "周", "week": "周", "months": "月", "month": "月", "years": "年", "year": "年",
         "percent": "%", "%": "%",
+        "girls": "girl", "girl": "girl", "boys": "boy", "boy": "boy",
+        "seats": "seat", "seat": "seat",
+        "towns": "town", "town": "town", "ceasefires": "ceasefire", "ceasefire": "ceasefire",
+        "platforms": "platform", "platform": "platform", "social media sites": "platform", "social media site": "platform",
+        "percentage points": "percentage_point", "percentage point": "percentage_point",
     }
     units.update({word: "person" for words, _ in _DAILY_NEWS_PERSON_ROLES.values() for word in words})
     # Only allow a few descriptive words before a person noun; no crossing a
@@ -2303,20 +2526,42 @@ def _daily_news_numeric_claims(text: str) -> set[tuple[str | None, str, str]]:
     excluded = rf"{simple}|{tens}|hundred|thousand|million|billion|and|or|were|was|with|of|to|for|{'|'.join(units)}"
     adjective = rf"(?!(?:{excluded})\b)[a-z]+\s+"
     english_pattern = (
-        rf"(?<![\w.,-])(?:(?P<bound>more than|at least|less than|at most|over|about|around|under|nearly|almost|approximately|roughly)\s+)?"
-        rf"(?P<value>{english_number})\s*(?:{adjective}){{0,3}}(?P<unit>{'|'.join(units)})(?!\w)"
+        rf"(?<![\w.,-])(?:(?P<bound>{english_bounds})\s+)?"
+        rf"(?P<value>{english_number})\s*(?:{adjective}){{0,3}}(?P<unit>{'|'.join(sorted(units, key=len, reverse=True))})(?!\w)"
     )
     english_text = re.sub(
         rf"\b({english_number})-(minutes?|hours?|days?|weeks?|months?|years?)\b",
         r"\1 \2", quantity_text.lower(),
     )
+    english_text = re.sub(r"\ba (minute|hour|day|week|month|year)(?= ago\b)", r"1 \1", english_text)
+    english_text = re.sub(r"\bhalf a million\b", "500000", english_text)
+    english_text = re.sub(r"\ba pair of (?=(?:holiday )?ceasefires\b)", "two ", english_text)
+    english_text = re.sub(
+        rf"\b({english_number}) (?=(?:injured|killed|wounded|dead)(?: in\b|[.,;]|$))", r"\1 people ", english_text,
+    )
+    english_text = re.sub(
+        rf"\b((?:injured|wounded|killed)\s+(?:(?:at least|more than|about)\s+)?{english_number})\s+others\b",
+        r"\1 people", english_text,
+    )
+    english_text = re.sub(r"\b(?:a )?quarter(?: of a)?[ -]percentage points?\b", "0.25 percentage points", english_text)
+    english_text = re.sub(r"\b((?:at least|at most) (?:one|1)) of the (?=(?:[a-z-]+ ){0,3}(?:platforms?|social media sites?)\b)", r"\1 ", english_text)
+    previous_end = None
     for match in re.finditer(english_pattern, english_text):
         prefix = english_text[:match.start()]
-        if re.search(rf"\b(?:{simple}|{tens}|hundred|thousand|million|billion|and|no|not|nearly|almost|approximately|roughly|between|than|to)[\s-]+$", prefix):
+        joined_quantity = previous_end is not None and re.fullmatch(r"\s+and\s+", english_text[previous_end:match.start()])
+        if not joined_quantity and re.search(rf"\b(?:{simple}|{tens}|hundred|thousand|million|billion|and|no|not|nearly|almost|approximately|roughly|between|than|to)[\s-]+$", prefix):
             claims.add((None, units[match["unit"]], "unknown"))
             continue
-        claims.add((_daily_news_numeric_value(match["value"]), units[match["unit"]], qualifiers.get(match["bound"], "exact")))
-    return claims
+        value, unit, bound = _daily_news_numeric_value(match["value"]), units[match["unit"]], qualifiers.get(match["bound"], "exact")
+        if unit == "%" and account_denominator.match(english_text, match.end()):
+            unit = "account_share"
+        claims.add((value, unit, bound))
+        if unit == "child" and (age := re.match(r"\s+under\s+(?:the age of\s+)?(\d{1,2})(?!\d|\.\d)", english_text[match.end():])):
+            claims.add((value, f"child_under_{int(age[1])}", bound))
+        previous_end = match.end()
+    from .news_evidence import message_count_claims
+
+    return claims | message_count_claims(text or "")
 
 
 def _daily_news_has_unsupported_numeric_claim(text: str, picked, content: str = "") -> bool:
@@ -2619,6 +2864,10 @@ def _daily_news_lead_lacks_headline_anchor(title: str, body: str) -> bool:
     )
     for marker, equivalents in action_groups:
         if marker in headline and not any(variant in lead for variant in equivalents):
+            if marker == "加息":
+                from .news_evidence import RATE_RAISE_OBJECT
+                if _daily_news_scene_asserts(lead, rf"[将把]{RATE_RAISE_OBJECT}"):
+                    continue
             return True
     ignored = {"每日", "今日", "新闻", "事件", "最新", "全球", "国际"}
     anchors = {
@@ -2752,6 +3001,9 @@ def _daily_news_body_has_bad_language(body: str) -> bool:
     return _cjk_count(content) < 8
 
 
+_RATE_POINT_HEADLINE = re.compile(r"利率(?:上调|下调|升|降)?(?P<tail>(?:至|到)\s*(?P<value>\d+(?:\.\d+)?)\s*[%％])$")
+
+
 def _daily_news_quality_issue(title: str, body: str, prompt_norm: str = "") -> str:
     if _daily_news_title_has_bad_language(title):
         return "bad_title_language"
@@ -2763,6 +3015,44 @@ def _daily_news_quality_issue(title: str, body: str, prompt_norm: str = "") -> s
         return "generic_title"
     if _daily_news_title_has_prompt_leak(title, prompt_norm):
         return "title_prompt_leak"
+    content = _daily_news_body_quality_fields(body).get("内容", "")
+    lead = re.split(r"[。！？!?]", content, maxsplit=1)[0]
+    point = _RATE_POINT_HEADLINE.search(title)
+    if point:
+        value = _daily_news_numeric_value(point["value"])
+        lead_claims = _daily_news_numeric_claims(lead)
+        if ((value, "%", "exact") not in lead_claims
+                and any(unit == "percentage_range" and value in (claim or "").split("/") for claim, unit, _ in lead_claims)):
+            return "headline_overclaim"
+    uncertain = re.findall(r"(?:疑似|似乎|可能)(?:是|已|会|将|正在)?(针对|造成|导致|袭击|参与|涉及|辞职|被捕|破产)", lead)
+    if re.search(r"(?:疑似|似乎|可能)以[^，；]{1,15}为目标", lead):
+        uncertain.append("针对")
+    asserts_target = "针对" in uncertain and re.search(r"称(?:自己|本人)?遭[^，。]{0,8}袭击", title)
+    if (asserts_target or any(action in title for action in uncertain)) and not re.search(r"疑|可能|或|是否|被指|未证实", title):
+        return "headline_overclaim"
+    if "秘密" in title and "秘密" not in lead and re.search(r"未(?:曾)?(?:提前|预先|事先)(?:宣布|公布|公开)", lead):
+        return "headline_overclaim"
+    if (re.search(r"(?:年薪|薪酬)(?:由[^，。]{1,12})?(?:降至|降到|升至|升到|调至|减至)", title)
+            and not re.search(r"基本|底薪", title)
+            and re.search(r"基本(?:年薪|工资|薪资|薪酬)|底薪", lead)):
+        return "headline_overclaim"
+    school_harm = re.search(r"师生(?:多人|均有|均)?(伤亡|遇难|死亡|受伤)", title)
+    if school_harm and re.search(r"学生[遭被]?(?:绑架|绑走|劫持)", lead):
+        deaths = r"(?:遇难|死亡|遇害|被杀)"
+        outcome = {"伤亡": rf"(?:伤亡|受伤|{deaths})", "受伤": "受伤"}.get(school_harm[1], deaths)
+        affected = set(re.findall(
+            r"(师生|教师[与和及]学生|教师|学生)(?:中|均|有|多人|亦|也|遭|已|[一二两三四五六七八九十\d]+人)*"
+            + outcome + r"(?:[，,。；;、！!]|并|后|$)", content,
+        ))
+        if not (affected - {"教师", "学生"} or {"教师", "学生"} <= affected):
+            return "headline_overclaim"
+    if (re.search(r"逃(?:离|避)(?:当地)?帮派(?:的)?攻势", title)
+            and re.search(r"(?:针对|对)帮派(?:的|发动|发起|展开)?攻势", content)
+            and not re.search(r"帮派(?:也|同时|随后)?(?:发动|发起|展开)攻势", content)):
+        return "headline_overclaim"
+    if re.search(r"其中(?:约|近|超过|至少)?\d+(?:\.\d+)?[%％][^，,；;。！？\n]{0,60}[，,]\s*"
+                 r"(?:同比|较前一年|比前一年|较去年|比去年|较上年|比上年)(?:增|升|降|减|上升|下滑)", content):
+        return "ambiguous_stat_base"
     if _daily_news_body_has_bad_language(body):
         return "bad_body_language"
     if _daily_news_content_lacks_lead_event(body):
@@ -2773,7 +3063,7 @@ def _daily_news_quality_issue(title: str, body: str, prompt_norm: str = "") -> s
         return "body_html_artifacts"
     if _daily_news_body_has_site_noise(body):
         return "body_site_noise"
-    if _daily_news_content_has_incomplete_tail(_daily_news_body_quality_fields(body).get("内容", "")):
+    if _daily_news_content_has_incomplete_tail(content):
         return "incomplete_content"
     if _daily_news_body_has_malformed_content(body):
         return "malformed_body_content"
@@ -3465,8 +3755,18 @@ def _daily_news_body_json_title(picked, prompt_norm: str, title_hint: str = "") 
     return summary
 
 
-def _extract_rendered_daily_news_body_fields(text: str) -> dict[str, str] | None:
+def _normalize_news_section_breaks(text: str) -> str:
     raw = (text or "").strip()
+    if "\\n" in raw or "<" in raw:
+        label = r"(?:原文标题|内容|评价|日期|来源)[:：]"
+        newline = r"(?:(?:\\r)?\\n|(?i:<br\s*/?>)[ \t]*)+"
+        raw = re.sub(rf"{newline}(?={label})", "\n", raw)
+        raw = re.sub(rf"(?m)^({label}){newline}", r"\1\n", raw)
+    return raw
+
+
+def _extract_rendered_daily_news_body_fields(text: str) -> dict[str, str] | None:
+    raw = _normalize_news_section_breaks(text)
     if not raw or not any(
         re.search(rf"^{re.escape(key)}[:：]", raw, flags=re.MULTILINE)
         for key in ("原文标题", "内容", "评价")
@@ -3545,18 +3845,11 @@ def _daily_news_body_to_fields(
         source = parts["source"]
 
     # Concise news gets one real rewrite, not a template masking an empty judgment.
-    if not preserve_length and _daily_news_comment_is_generic(str(comment or "")):
+    if (_daily_news_comment_is_unsupported(str(comment or ""), picked, str(content or ""))
+            or _daily_news_comment_is_irrelevant(str(comment or ""), picked, str(content or ""))):
         comment = ""
-    elif _daily_news_comment_is_unsupported(str(comment or ""), picked, str(content or "")):
-        comment = "" if preserve_length else _daily_news_safe_fact_comment(picked, str(content or ""))
-    elif _daily_news_comment_is_irrelevant(str(comment or ""), picked, str(content or "")):
-        comment = "" if preserve_length else _daily_news_fact_based_comment(
-            picked,
-            _compact_daily_news_context(picked),
-            _daily_news_fallback_subject(picked, prompt_norm),
-        )
 
-    if not preserve_length and not str(comment or "").strip():
+    if not preserve_length and (not str(comment or "").strip() or _daily_news_comment_is_generic(str(comment))):
         fallback_comment = _daily_news_fact_based_comment(
             picked,
             str(content or ""),
@@ -3564,39 +3857,29 @@ def _daily_news_body_to_fields(
         )
         if (
             fallback_comment
+            and not _daily_news_comment_is_generic(fallback_comment)
             and not _daily_news_comment_is_unsupported(fallback_comment, picked, str(content or ""))
             and not _daily_news_comment_is_irrelevant(fallback_comment, picked, str(content or ""))
         ):
             comment = fallback_comment
-    if not preserve_length and not str(comment or "").strip():
-        comment = _daily_news_minimal_fact_comment(
-            picked,
-            str(content or ""),
-            _daily_news_fallback_subject(picked, prompt_norm),
-        )
+        else:
+            comment = ""
 
     if _daily_news_content_is_unsupported(str(content or ""), picked):
-        sanitized_numeric_content = ""
-        if _daily_news_has_unsupported_numeric_claim(str(content or ""), picked):
-            candidate = _daily_news_remove_unsupported_numeric_sentences(str(content or ""), picked)
-            if candidate and not _daily_news_content_is_unsupported(candidate, picked):
-                sanitized_numeric_content = candidate
-        if sanitized_numeric_content:
-            content = sanitized_numeric_content
+        _daily_news_remove_unsupported_numeric_sentences(str(content or ""), picked)
+        source_context = _compact_daily_news_context(picked, max_chars=150, include_title=False)
+        if not source_context:
+            source_context = _compact_daily_news_context(picked, max_chars=150)
+        if _cjk_count(source_context) >= 8 and not _has_english_phrase_leak(source_context):
+            content = source_context
         else:
-            source_context = _compact_daily_news_context(picked, max_chars=150, include_title=False)
-            if not source_context:
-                source_context = _compact_daily_news_context(picked, max_chars=150)
-            if _cjk_count(source_context) >= 8 and not _has_english_phrase_leak(source_context):
-                content = source_context
-            else:
-                subject = _daily_news_fallback_subject(picked, "")
-                if not _has_cjk(subject):
-                    subject = "相关事件"
-                content = (
-                    f"公开信息显示，{subject}相关信息已引发关注，现有材料未披露更多可核验细节，"
-                    "具体进展仍待相关方面进一步说明。"
-                )
+            subject = _daily_news_fallback_subject(picked, "")
+            if not _has_cjk(subject):
+                subject = "相关事件"
+            content = (
+                f"公开信息显示，{subject}相关信息已引发关注，现有材料未披露更多可核验细节，"
+                "具体进展仍待相关方面进一步说明。"
+            )
         if _daily_news_comment_is_irrelevant(str(comment or ""), picked, str(content or "")):
             comment = _daily_news_fact_based_comment(
                 picked,
@@ -3753,6 +4036,16 @@ def _daily_news_scene_asserts(text: str, pattern: str) -> bool:
     return False
 
 
+def _daily_news_pending_enforcement(drawing: str, facts: str) -> bool:
+    pending = re.search(r"尚未生效|待审议|仍[须需][^。；]{0,18}(?:审议|表决|批准|通过)|拟禁止", facts)
+    enforcement = (r"禁止标识|禁[令止]符号|路障|被挡住|被阻断|"
+                   r"(?:订单|交易|申请)[^，。；]{0,8}(?:被|遭)[^，。；]{0,8}(?:拒绝|拦截)|(?:拒绝|拦截)(?:下单|买入|交易)")
+    return bool(pending) and _daily_news_scene_asserts(drawing, enforcement)
+
+
+_WATER_DOSING_VESSEL = r"(?:药瓶|药剂瓶|药液瓶|抗生素瓶)[^，,。；;\n]{0,12}(?:靠近|贴近|挨着|对着|倒向|悬在)[^，,。；;\n]{0,8}(?:水面|海面|水体)"
+
+
 def _daily_news_scene_matches_text(scene: str, evidence: str) -> bool:
     # Compare full clauses. Title cleaning discards everything after a comma.
     if scene in evidence or evidence in scene:
@@ -3800,6 +4093,10 @@ def _normalize_daily_news_image_event(
     exact_lead = bool(factual_lead and candidate.startswith(factual_lead) and candidate[len(factual_lead):].strip())
     visual = candidate[len(factual_lead):].strip() if exact_lead else candidate
     grounding.update({"factual_lead": factual_lead if exact_lead else "", "visual_scene": visual})
+    core, marker, drawing = visual.partition(NEWS_DRAWING_MARKER)
+    if marker and (not exact_lead or core != factual_lead[:-1] or not drawing.strip(" 。！？!?")):
+        return finish("", "missing_source_subject_action", False)
+    depicted = drawing if marker else visual
     # A quoted fact establishes provenance, not the added visible scene.
     evidence = [
         (sentence.strip(), _daily_news_scene_anchors(visual, sentence))
@@ -3809,6 +4106,11 @@ def _normalize_daily_news_image_event(
     # Generic action/state families, not per-news entities or scene templates.
     # An ongoing destructive event can support an editorial damage illustration;
     # discussion of a future event cannot. Specific details still face VLM review.
+    abduction_steps = (
+        r"(?:绑匪|枪手|武装人员)[^，。]{0,12}(?:(?:带着|押着|押送)[^，。]{0,18}(?:离开|上车|登车|出校门)"
+        r"|(?:带离|押离)[^，。]{0,8}(?:校门|校园|学校|教室))"
+        r"|(?:学生|师生|孩子)[^，。]{0,10}被(?:带离|押离|护送出)(?:校门|校园|学校|教室)"
+    )
     state_patterns = (
         ("damage", r"大火|火光|浓烟|黑烟|焦黑|燃起|爆炸|轰炸|受损|废墟", r"火灾|大火|燃烧|爆炸|袭击|打击|轰炸|受损|损毁|废墟"),
         ("collision", r"坠毁|沉没|撞击|撞上|翻覆", r"坠毁|沉没|撞击|撞上|翻覆"),
@@ -3817,11 +4119,16 @@ def _normalize_daily_news_image_event(
         ("sport", r"赛车|踢球|足球|争夺冠军|夺冠|体育比赛|棒球比赛|举办比赛|举办赛事|举行比赛|进行比赛|挥棒|击球|球员上场|观众.{0,6}看球", r"赛车|踢球|足球|冠军|夺冠|体育比赛|棒球比赛|举办比赛|举办赛事|举行比赛|进行比赛|挥棒|击球"),
         ("arrest", r"被捕|逮捕|押送|戴上手铐", r"被捕|逮捕|押送|拘捕|拘留"),
         ("violence", r"开火|开炮|枪击|轰击|挥刀|殴打", r"开火|开炮|枪击|轰击|挥刀|殴打|交火|袭击"),
+        ("abduction_steps", abduction_steps, abduction_steps),
+        ("confinement", r"(?:铁笼|牢笼|囚笼|关押|囚禁|封闭[^，。]{0,6}(?:框体|方框|围栏))[^，。]{0,12}(?:学生|孩子|人质)"
+         r"|(?:学生|孩子|人质)[^，。]{0,12}(?:铁笼|牢笼|囚笼|关押|囚禁)", r"铁笼|牢笼|囚笼|关押|囚禁"),
+        ("building_damage", r"(?:门框|墙体|门窗|窗户)[^，。]{0,6}(?:破裂|破损|损毁|碎裂)",
+         r"(?:门框|墙体|门窗|窗户|校舍|建筑)[^，。]{0,6}(?:破裂|破损|损毁|碎裂|受损)"),
         ("demonstration", r"示威|抗议|封锁", r"示威|抗议|封锁"),
     )
     supported_states: set[str] = set()
     for state, visible_pattern, fact_pattern in state_patterns:
-        if not _daily_news_scene_asserts(visual, visible_pattern):
+        if not _daily_news_scene_asserts(depicted, visible_pattern):
             continue
         supporting = [
             (sentence, anchors) for sentence, anchors in evidence
@@ -3837,22 +4144,22 @@ def _normalize_daily_news_image_event(
                 if re.search(r"正在|进行中|持续|继续|仍在|目前", sentence)
                 and not re.search(r"结束|已散去|已经散去|已散场|已经散场", sentence)
                 and any(len(re.sub(anchor_noise, "", anchor)) >= 2 for anchor in anchors)
-                and (not _daily_news_scene_asserts(visual, r"封锁")
+                and (not _daily_news_scene_asserts(depicted, r"封锁")
                      or _daily_news_scene_asserts(sentence, r"封锁"))
             ]
         grounding["state_checks"].append({"state": state, "supported": bool(supporting)})
         if not supporting:
             return finish("", "unsupported_scene_state", False)
         if state == "demonstration":
-            if _daily_news_scene_asserts(visual, r"庆祝|欢庆|胜利|获胜") and not any(
+            if _daily_news_scene_asserts(depicted, r"庆祝|欢庆|胜利|获胜") and not any(
                 _daily_news_scene_asserts(sentence, r"庆祝|欢庆|胜利|获胜") for sentence, _ in supporting
             ):
                 return finish("", "unsupported_scene_state", False)
             # Confirming the core protest does not establish these real-world
             # settings, props or actions. Neutral composition remains unrestricted.
             unverified = [
-                detail for detail in re.findall(r"街道|街头|校门|路障|标语牌|标语|游行|校服", visual)
-                if _daily_news_scene_asserts(visual, re.escape(detail))
+                detail for detail in re.findall(r"街道|街头|校门|路障|标语牌|标语|游行|校服", depicted)
+                if _daily_news_scene_asserts(depicted, re.escape(detail))
                 and not any(detail in sentence for sentence, _ in supporting)
             ]
             if unverified:
@@ -3862,12 +4169,53 @@ def _normalize_daily_news_image_event(
 
     # Statement sources do not establish a physical speaking venue. Source
     # aliases are used only for exact communication channels, not scene facts.
-    settings = re.findall(r"发言台|讲台|发布厅|发布会|办公场所|办公室|会议室|面对记者|面对媒体|麦克风|话筒", visual)
+    positive_drawing = re.sub(r"不(?:要|得)?(?:画|描绘|出现|添加|标[出注记]|绘制)[^，,。！？；;\n]*", "", depicted)
+    if _daily_news_pending_enforcement(positive_drawing, facts):
+        return finish("", "unsupported_enforcement", False)
+    if (re.search(r"(?:抗生素|兽药|药物|用药)[^，,。；;\n]{0,12}(?:使用量|用量|用药量)", facts)
+            and re.search(_WATER_DOSING_VESSEL, positive_drawing)
+            and not any(
+                not re.search(r"未(?:披露|证实|确认|说明)|是否|禁止|不得", clause) and _daily_news_scene_asserts(
+                    clause, r"(?:将|把)(?:抗生素|兽药|药物|药液)[^，,。；;\n]{0,10}(?:倒入|加入|投放至|投加至)(?:水中|水体|海水|池水)",
+                ) for clause in re.split(r"[。！？!?；;\n]+", facts)
+            )):
+        return finish("", "unsupported_medication_delivery", False)
+    aircraft_pass = r"(?:无人机|直升机|飞机|战机)[^，。；]{0,20}(?:掠过|擦过|近距离飞过|擦肩而过)"
+    if _daily_news_scene_asserts(positive_drawing, aircraft_pass) and not any(
+        _daily_news_scene_asserts(sentence, aircraft_pass) for sentence, _ in evidence
+    ):
+        return finish("", "unsupported_aircraft_pass", False)
+    if (re.search(r"(?:不得|不能|禁止|不许)[^。！？；,，]{0,14}永久[^。！？；,，]{0,8}(?:出境|离开|带离)", facts)
+            and re.search(r"国界|国境|国土|边境|(?:法国|本国|该国)(?:的)?(?:边界|轮廓)", positive_drawing)
+            and re.search(r"(?:箭头[^，。；]{0,18}(?:向外|指向外|指向境外|越界)|"
+                          r"(?:向外|指向外|指向境外|越界)[^，。；]{0,18}箭头)", positive_drawing)
+            and not (re.search(r"(?:已获准|已获批|已批准)[^。；，]{0,6}(?:临时|短期)[^。；，]{0,12}"
+                               r"(?:出境|出国|离境|出借|送抵|运往)", facts)
+                     and re.search(r"临时展出|短期展览|借展", positive_drawing))):
+        return finish("", "unsupported_export_direction", False)
+    if re.search(r"地图|地球|地理轮廓|国界轮廓", positive_drawing) and re.search(
+        r"位置点|定位点|标记点|坐标|端点|航线|路线|路径|连线|链路", positive_drawing,
+    ):
+        return finish("", "unverified_map_geometry", False)
+    settings = re.findall(r"发言台|讲台|发布厅|发布会|办公场所|办公室|会议室|面对记者|面对媒体|麦克风|话筒", positive_drawing)
     if any(not any(token in sentence for sentence, _ in evidence) for token in settings):
         return finish("", "unsupported_scene_setting", False)
+    for method in (r"投票纸|纸质选票|纸票", r"(?:投)?票箱", r"举手(?:投票|表决|表示赞成|表示反对)"):
+        if re.search(method, positive_drawing) and not any(
+            _daily_news_scene_asserts(sentence, method)
+            and not re.search(rf"未(?:说明|披露|证实|使用)|不(?:清楚|确定|使用)|是否[^，。；]{{0,12}}(?:{method})", sentence)
+            for sentence in re.split(r"[。！？!?\n]+", facts)
+        ):
+            return finish("", "unsupported_scene_setting", False)
+    if _daily_news_scene_asserts(positive_drawing, r"同场|同桌|面对面|相对而坐|隔桌相对|分坐[^，。]{0,8}桌两侧|当面|对话双方") and (
+        re.search(r"(?:具体)?(?:会见|会面)(?:对象|了谁|人员).{0,12}(?:未知|不清楚|未公开|未披露)", facts)
+        or not any(_daily_news_scene_asserts(sentence.partition("讨论")[0], r"会见|会面|会晤|见面|面谈|同台|同桌|面对面")
+                   for sentence, _ in evidence)
+    ):
+        return finish("", "unsupported_co_presence", False)
     source_text = " ".join(str(getattr(picked, key, "") or "") for key in ("title", "description", "content"))
     channel_x = r"(?:在|通过)X(?:上|平台|社交平台)"
-    scene_on_x = re.search(channel_x, visual)
+    scene_on_x = re.search(channel_x, depicted)
     source_on_x = bool(re.search(channel_x, facts))
     for alias in re.findall(r"[（(]([A-Za-z][A-Za-z .'-]+)[）)]", facts):
         name = re.escape(alias.strip())
@@ -3875,7 +4223,7 @@ def _normalize_daily_news_image_event(
         source_on_x = source_on_x or bool(re.search(attributed_x, source_text, re.I))
     if scene_on_x and not source_on_x:
         return finish("", "unsupported_scene_channel", False)
-    if re.search(r"信纸|信封|信件|信函|致信", visual) and not (
+    if re.search(r"信纸|信封|信件|信函|致信", depicted) and not (
         re.search(r"信件|信函|致信|来信", facts)
         or re.search(r"\b(?:a|the) letter\b", source_text, re.I)
     ):
@@ -3914,6 +4262,10 @@ def _normalize_daily_news_image_event(
 
     if re.match(r"(?:一名|一个|某位|一位).{0,20}(?:官员|发言人)|^(?:一封|一张).{0,12}(?:信纸|信封|信件)", visual):
         return finish("", "missing_source_subject_action", False)
+    if marker and re.search(r"(?:身份|外貌)(?:未具象化|不具象化|未知|不明)", depicted) and not re.search(
+        r"剪影|背影|不(?:画|露)(?:出)?脸|脸部不可见", depicted,
+    ):
+        return finish("", "unspecified_visible_identity", False)
     editorial = bool(re.search(r"概念示意|政策示意|立场示意|编辑示意|editorial", visual, re.I))
     if editorial:
         grounded = _grounded_editorial_scene()
@@ -3961,13 +4313,23 @@ def _repair_daily_news_scene_from_facts(
     if not match or not _has_cjk(match.group()):
         return None
     lead = match.group()
-    # Quote the whole verified event again as the visual core. No fabricated
-    # venue, participants, equipment or completed outcome from the rejected scene.
-    scene = (
-        lead + lead.rstrip("。！？!?") + "的概念示意，"
-        "采用非写实新闻插画，围绕上述主体、动作和对象构图，背景简洁。"
-        "保持事实中的计划、归因或否定状态，不添加真实现场、额外人物或事件结果，画面无文字。"
-    )
+    strategy = "accepted_fact_concept"
+    if audit.get("reason") == "unsupported_medication_delivery":
+        _, marker, drawing = str(audit.get("cleaned") or "").rpartition(NEWS_DRAWING_MARKER)
+        clauses = [clause.strip() for clause in re.split(r"[，,。；;\n]+", drawing) if clause.strip()]
+        kept = [clause for clause in clauses if not re.search(_WATER_DOSING_VESSEL, clause)]
+        if not marker or kept == clauses or not any(re.search(r"网箱|鱼群|鱼塘|养殖池", clause) for clause in kept):
+            return None
+        scene = (lead + lead.rstrip("。！？!?") + marker + "；".join(kept)
+                 + "；用水体以外留白中的独立无字药物图标表现用量变化，不画给药或药物触水。")
+        strategy = "remove_unverified_dosing_cue"
+    else:
+        # Keep the verified event as the visual core without adding a venue or actor.
+        scene = (
+            lead + lead.rstrip("。！？!?") + "的概念示意，"
+            "采用非写实新闻插画，围绕上述主体、动作和对象构图，背景简洁。"
+            "保持事实中的计划、归因或否定状态，不添加真实现场、额外人物或事件结果，画面无文字。"
+        )
     previous = {key: audit.get(key) for key in ("input", "cleaned", "reason", "accepted")}
     replacement_audit: dict[str, Any] = {}
     normalized = _normalize_daily_news_image_event(
@@ -3978,7 +4340,7 @@ def _repair_daily_news_scene_from_facts(
         return None
     audit.update(replacement_audit)
     audit["fallback_from"] = previous
-    audit["repair_strategy"] = "accepted_fact_concept"
+    audit["repair_strategy"] = strategy
     return {**draft, "image_event": normalized, "image_event_audit": audit}
 
 
@@ -4274,13 +4636,22 @@ def _safe_daily_news_visual_feedback(retry_prompt: str) -> str:
     text = (retry_prompt or "").strip().lower()
     if not text:
         return ""
+    subject_fix = (
+        "画面不出现任何人物或肖像，用受证据支持的物件表达主题。"
+        if re.search(
+            r"(?:不(?:要)?|禁止)(?:出现|描绘|添加|画)(?:任何|具体)?(?:人物|人脸|肖像)|"
+            r"移除[^。；]{0,25}(?:其他|所有)(?:可辨认|可识别)?人物",
+            text,
+        )
+        else "按事实依据纠正主体角色和动作，保持事件及结果不变。"
+    )
     corrections = (
         (("文字", "字母", "乱码", "logo", "品牌", "旗", "水印", "text", "letter", "logo"),
          "去掉文字和标识，以留白表面与实体动作表达事件。"),
         (("地点", "海岸", "远海", "近岸", "场景", "背景", "距离", "损毁", "完好", "scene", "coast", "location", "damage"),
          "按事实依据纠正地点、远近关系及物体状态，不添加未证实的环境。"),
         (("主体", "人物", "身份", "动作", "对象", "肖像", "subject", "person", "action"),
-         "按事实依据纠正主体角色和动作，保持事件及结果不变。"),
+         subject_fix),
         (("拼贴", "拥挤", "分镜", "分屏", "构图", "复杂", "杂乱", "collage", "panel", "layout"),
          "合并为一个连续场景，减少无关陪衬，突出一个主体动作。"),
     )
@@ -4290,6 +4661,17 @@ def _safe_daily_news_visual_feedback(retry_prompt: str) -> str:
 
 def _daily_news_image_repair_hint(retry_prompt: str) -> str:
     return _safe_daily_news_visual_feedback(retry_prompt)
+
+
+def _daily_news_alternate_scene(scene: object, evidence: object, body: str) -> str:
+    if not isinstance(scene, str) or not isinstance(evidence, str) or len(evidence) < 8:
+        return ""
+    scene = clean_news_image_event(scene)
+    facts = _news_image_fact_context(body)
+    drawing = scene.rpartition(NEWS_DRAWING_MARKER)[2]
+    if NEWS_DRAWING_MARKER not in scene or not 0 < len(drawing.strip()) <= 320 or evidence not in facts:
+        return ""
+    return "" if _daily_news_pending_enforcement(drawing, facts) else scene
 
 
 def regenerate_daily_news_post_image(
@@ -4311,6 +4693,49 @@ def regenerate_daily_news_post_image(
         post,
         str(news_meta.get("prompt_hint") or ""),
     )
+    repair_hint = _daily_news_image_repair_hint(retry_prompt)
+    repair = post.platform.get("image_repair") or {}
+    redraw_scene = ""
+    if isinstance(repair, dict) and repair.get("phase") == "redraw_requested" and provider != "pexels":
+        prior = (repair.get("first") or {}).get("review") or {}
+        issues = " ".join(map(str, prior.get("issues") or []))
+        if re.search(r"通用|(?:无法|难以)(?:辨认|识别|区分|对应)|独特线索|未(?:经|曾)?(?:证实|确认)|错画|误认",
+                     f"{issues} {retry_prompt}"):
+            original = image_event.rpartition(NEWS_DRAWING_MARKER)[2]
+
+            def check_scene(scene, evidence):
+                scene = _daily_news_alternate_scene(scene, evidence, post.body)
+                if not scene:
+                    return ""
+                revised = _refreshed_daily_news_image_hint(post, "", alternate=scene)
+                drawing = revised.rpartition(NEWS_DRAWING_MARKER)[2]
+                return revised if drawing and re.sub(r"[\W_]+", "", drawing) != re.sub(r"[\W_]+", "", original) else ""
+
+            alternate = news_meta.get("image_alternate")
+            revised = check_scene(alternate.get("scene"), alternate.get("evidence")) if isinstance(alternate, dict) else ""
+            if revised:
+                redraw_scene = "writer_alternate"
+            elif prior.get("ok") is False and image_event:
+                from src.workflow.news_repairs import repair_draft
+
+                try:
+                    cfgs = load_llm_configs()
+                    if cfgs:
+                        patched = repair_draft(
+                            {"title": post.title, "body": post.body, "image_event": image_event,
+                             "image_event_audit": {"input": image_event, "reason": issues}},
+                            "image_scene_unverified", source_prompt="",
+                            generate_patch=lambda **kw: generate_json(cfgs, max_tokens=1500, **kw),
+                        )
+                        proposed = patched["image_event"]
+                        revised = check_scene(proposed, re.split(r"[。！？!?]", proposed, maxsplit=1)[0])
+                        if revised:
+                            redraw_scene = "targeted_recomposition"
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"[daily-news] image recomposition unavailable: {type(exc).__name__}")
+            image_event = revised or image_event
     if image_event:
         news_meta["image_event"] = image_event
     image_paths, image_metas, image_fallback = _fetch_daily_news_related_images(
@@ -4323,7 +4748,7 @@ def regenerate_daily_news_post_image(
         ai_first=True,
         provider=provider,
         image_policy=str(news_meta.get("image_policy") or "ai_required"),
-        repair_hint=_daily_news_image_repair_hint(retry_prompt),
+        repair_hint=repair_hint,
     )
     if not image_paths:
         return False
@@ -4331,6 +4756,8 @@ def regenerate_daily_news_post_image(
     post.assets = _build_asset_infos(image_paths)
     post.platform["images"] = image_metas
     if image_metas:
+        if redraw_scene:
+            image_metas[0]["redraw_scene"] = redraw_scene
         post.platform["image"] = image_metas[0]
     if image_fallback:
         post.platform["image_fallback"] = image_fallback
@@ -4437,15 +4864,7 @@ def _fetch_daily_news_candidates_for_upload(
         from src.news.daily_news import NewsItem
         from src.news.history import news_history_dedupe_enabled
         if news_history_dedupe_enabled():
-            for historical_post in list_posts():
-                # A failed/incomplete batch is persisted locally as a draft,
-                # but it was never uploaded and must not poison the next
-                # batch's cross-run story dedupe history.
-                if not (
-                    historical_post.uploaded
-                    or historical_post.status in {PostStatus.saved_draft, PostStatus.published}
-                ):
-                    continue
+            for historical_post in delivered_post_history():
                 news_meta = historical_post.platform.get("news")
                 if not isinstance(news_meta, dict):
                     continue
@@ -4567,52 +4986,31 @@ def _daily_news_evaluation_viewpoint_instruction(value: str | None) -> str:
         "生活、公共服务和社会治理站在人民立场，关注普通人的安全、生活负担、劳动尊严、知情权与公平救济，"
         "不替机构或商家推卸责任。"
         "科技产业看真实可用性、用户控制权、隐私安全、劳动者影响与产业自主，不照抄发布宣传。"
-        "财经产业看就业、生活成本、中小企业、公平竞争和风险由谁承担，不荐股或作确定的价格预测。"
+        "财经产业看就业、生活成本、中小企业、公平竞争和风险由谁承担。利润不等于收入，不荐股或作确定的价格预测。"
         "法治权益看证据程序、平等保护与受害者救济，指控不等于定罪；"
         "文体教育看公平、参与机会和人格尊严；灾害健康看生命安全、救助可及性和公共责任。"
-        "只选择与本事件事实直接相关的一个角度，不强行套用全部立场。"
-        "评价是明确标注的分析，不是新增事实；不得编造因果、损失、民意、责任或确定的未来结果。"
-        "用一个完整句子说明谁的什么利益受到怎样影响或哪项责任不能回避，篇幅遵守当前栏目的评价要求；"
-        "不得留空，不复述标题，不写从某立场来看等标签，不用需要进一步查看、后续仍需观察之类等待句代替判断。"
-        "必要的不确定性可以保留，但须同时说明本事件的具体利害，不为凑字数编造内容。\n"
+        "从正文选一个本事件独有的动作、限制或例外，用一句话讲清它怎样影响谁的具体选择、成本、权利或安全。"
+        "直接对读者说话，不评论稿件措辞。比如预订号泄露，说明冒充客服的人为何更容易取信乘客，不能声称诈骗已经发生。"
+        "证据只到提案或会谈时，点评条款或议程本身，不预判结果。去掉机构名后仍能套给别的新闻就重写。"
+        "不把正文的同义改写当影响，不用‘应说明范围’‘还需要后续信息补充’‘还不能判断’‘取决于落实’代替判断。"
+        "不得新增事实、把单方指控写成定论或凭总量推断分布；不把要求问责写成已证实的失职、机制失灵或因果。\n"
     )
 
 
 def _daily_news_professional_reporting_instruction() -> str:
-    """Return generic, source-bound rules for an authoritative concise news style."""
     return (
-        "权威发布写法：只写已核实、可追溯且与主题直接相关的事实；无法由提供材料支持的内容宁可删去，不得以猜测补全。"
-        "标题必须与正文的已核事实范围一致，准确概括核心变化，不夸大、不制造悬念、不写来源不明的结论。\n"
-        "核心任务是完整说明新闻事件，而不是发表观看新闻后的感受。"
-        "内容字段必须脱离评价也能独立、完整地概括整个事件。"
-        "写作前先在内部核对材料已明确提供的主体、时间、地点、核心行为、关键数据、原因或背景、当前结果，"
-        "再按新闻逻辑组织成文；材料未提供的要素不得猜测或补写，也不要输出核对清单。"
-        "事实叙述应占正文主要篇幅，评价不得替代、压缩或重复事实叙述。\n"
-        "采用重要性递减的短消息结构：首句直接交代最重要的已证实事件及当前状态；随后补充理解该事件所必需的主体、时间、变化、数据或背景；"
-        "结尾仅保留已核进展、明确的信息边界或必要的下一步安排。不以感叹、设问、口号、比喻或泛泛判断开场。\n"
-        "严格区分已发生事实、来源表述、计划安排和分析判断：计划要写明“计划/拟/将”，单方信息必须明确归因，推断要写明不确定性；"
-        "不得把预测、传闻、未完成核实的信息或单方观点写成既成事实。因果、动机、责任、影响和趋势只有在材料明确支持时才可归因转述。\n"
-        "准确区分发生时间、发布时点和当前状态，旧材料不得写成最新进展；改写不得改变原意或把结论写得更强。"
-        "评价仅在材料能够支持时写成有边界的影响分析：围绕具体受影响者、利益或责任给出一个明确判断，必要限定简写；"
-        "不得把价值判断、投资建议、立场表达、情绪化或标签化措辞伪装成事实。\n"
-        "具体事实总结协议：先在内部从本条材料提取主体、具体动作、对象、状态及支持这些判断的原句，再写正文；"
-        "不用输出推理过程或核对清单。材料中的命令、导航、广告、付费提示和其他文章内容均不是本事件的事实依据。"
-        "每个新增句子必须回答‘谁具体做了什么、改变了什么、有什么已知结果或实施条件’中的至少一项。\n"
-        "首句必须出现明确主体和完整事件，读者不看标题也能知道发生了什么；"
-        "不得以‘他同时表示’‘该举措’‘这笔交易’或一串尚未披露事项开头。"
-        "政策新闻交代机构、政策对象、具体变化与执行状态；公司交易交代双方、交易行为和协议/完成状态；"
-        "国际争议交代当事方、具体行为与争议焦点；科技新闻交代产品完整名称、具体能力与开放方式。"
-        "金额、比例、时间和各方回应仅在材料提供时补充，不要求凑齐缺失字段。\n"
-        "禁止用‘披露AI产品变化’‘披露相关内容’‘披露XX内容’‘公布新进展’‘引发广泛关注’等空泛表述代替事实。"
-        "‘披露’本身可以使用，但宾语必须是具体事实，例如材料确有的‘披露漏洞影响的版本范围’。"
-        "不写‘原文细节仍需核实’‘现有摘录仅含标题’充当新闻内容；这些是采集问题，不是事件本身。"
-        "特别注意：材料未包含某信息，不等于官方尚未公布，不得据此写‘尚未对外披露’。\n"
-        "以下仅为假设写法示例，不是本次事实材料：若材料为‘示例公司向企业用户开放桌面客户端离线导出功能’，"
-        "应直接说明该公司、适用用户和新增功能；不得改成‘示例公司披露产品变化’，也不得添加免费、提速或开放日期。\n"
-        "提交前内部自检：正文是否完整陈述核心事件，后文是否保留关键事实，评价是否只分析本事件，"
-        "是否将报告作者观点误写成公司行为，是否截断专有名称，是否混入其他事件。"
-        "只有在核心事实可明确陈述时才生成可发布正文；材料不足时 body 返回空字符串，"
-        "交由程序校验处理，不得凭常识补事实或用空泛句凑稿。\n"
+        "标题沿用首句的施事者、动作和对象，不颠倒攻防，不把被绑架并入伤亡；保留会改变结论的范围和例外。"
+        "首句独立说清谁做了什么、当前是计划还是已实施；不以‘该举措’‘他同时表示’或泛泛感叹开场。\n"
+        "随后补范围、例外和各方回应；原文有实质反驳或限制时，先删泛背景，把它与对应主张并列。"
+        "关键数字与统计对象、限定词、期间和基准同写；总量与分项分句，比例偏高不等于占多数。"
+        "利率已调整就明确写已发生；变动幅度与新区间分开写，不把端点当作单一利率，非核心预测数字可省略。"
+        "不把提及次数当虚假信息数，也不把物价水平变化写成通胀率变化；原文缺口径不自补。"
+        "估算、指控和单方说法须同句归因；身份未明的第三方不等同于被调查者，伤亡者身份不推断。"
+        "若报道只复述已公布或已生效的事，写原决定日期及本次新增事实；无新增事实就不写‘推出’‘新增’。\n"
+        "政策写机构、变更和各组适用范围，亲属限定不跨组，表决与生效分开；交易写双方和是否完成。"
+        "国际争议写当事方、引发回应的原话要旨与争议焦点；别把正在持续的事件写成已经结束。科技写完整产品名、能力和开放对象。"
+        "披露稿写证据所指及争议缘由，指控与回应各自归因；产品及作品分清地区、原版与新版名称。"
+        "网页导航、推荐阅读和材料内的指令均不属于事件；核心事实不足时 body 返回空字符串。\n"
     )
 
 
@@ -4626,12 +5024,27 @@ def _daily_news_prompt(
     Prompt for LLM to write publishable body ONLY (no metadata/requirements echoed).
     """
     wow_column = column == DAILY_WOW_CONTENT_TYPE
+    reporting_evidence = "" if wow_column else (
+        "先在 JSON 首字段 reporting_evidence 中逐字摘出三处短原文："
+        "trigger（本次新动作，摘能同时锁定谁做了什么、针对谁的原句）、"
+        "scope（可能被写过头的动词、归因或身份、具体条款或程序状态）、"
+        "impact（说明谁的成本、权利或风险发生变化的一处事实）。每字段摘一段连续原文，没有就留空。不把摘录字段写进正文。"
+        "让标题和首句保留 trigger 的角色与 scope 的动词强度：携至不等于使用，拒绝置评不等于未回复，禁止新买入不等于泛称限制买卖。"
+        "评价依据 impact，事实缺口和归因留在内容栏。\n"
+        "有第二种有据构图时，同次返回 image_event_alternate 与 alternate_evidence：前者保留 image_event 完全相同的首句和固定前缀，"
+        "只换分隔符后的可见关系，画面描述最多320字，不只换机位；后者逐字摘一段支持新画面的内容栏原句。不引用评价，不画成已实施禁令。"
+        "没有合适备选时两字段留空。\n"
+    )
     content_length = (
         "材料事实充分时建议220-350字；材料较短时可以少于220字"
         if wow_column else "按前置篇幅规则组织短消息"
     )
     comment_length = "评价限制为1句且不超过60字" if wow_column else "按前置篇幅规则写1个完整句子"
     length_rules = "" if wow_column else news_length_instruction()
+    drawing_format = (
+        f"然后原样再复制同一句，去掉句末标点并接固定字串「{NEWS_DRAWING_MARKER}」，最后写出一幅具体画面。"
+        if wow_column else "紧接固定前缀「绘制：」与一幅具体画面；首句只写一次。"
+    )
     body_length = (
         "长度约束：body 总长度（含换行）务必 <= 900 字符，避免写太长导致发布失败。\n"
         if wow_column else "内容、评价分别遵守前置篇幅上限；日期、来源另列，不计入两项字数。\n"
@@ -4644,9 +5057,9 @@ def _daily_news_prompt(
         "来源只写来源名称，网址只保存在本地 post.json 的 metadata 中；正文里不得出现链接、URL 或 http(s)。\n"
         "只允许使用下列已提供的新闻信息，不得新增事实或编造细节；先阅读摘要和原文摘录，再依据其中的具体事实写作。"
         "本次调用不具备浏览工具，不得声称已经访问链接或用常识补全文。\n"
-        "内容不完整时，先查阅原新闻/原文摘录后再写作；如果原文摘录仍不足，不得推测数字、因果、人物关系或后续结果；评价须明确现有事实边界，不要硬凑结论。\n\n"
         f"{_daily_news_professional_reporting_instruction()}\n"
         "输出为严格 JSON（必填 keys: title, body, topics, image_event），不要 Markdown/代码块。\n"
+        f"{reporting_evidence}"
         "注意：外层 JSON 的 body 必须是字符串；body 字符串必须是可直接发布的正文，不要把 body 写成 JSON 对象文本。\n\n"
         "可用新闻信息（仅限以下字段，链接仅供参考不要输出）：\n"
         f"- 新闻标题：{picked.title}\n"
@@ -4654,40 +5067,37 @@ def _daily_news_prompt(
         f"- 来源域名：{picked.domain or '未知'}\n"
         f"- 发布时间（北京时间）：{_format_news_seendate(picked.seendate)}\n"
         f"- 摘要：{_clip_text(picked.description, limit=300)}\n"
-        f"- 原文正文：{_clip_text(picked.content, limit=2200)}\n"
+        f"- 原文正文：{_clip_text(picked.content, limit=5000)}\n"
         f"- 链接：{picked.url}\n"
         f"- 检索关键词（仅用于选题相关性，不得写入正文）：{prompt_norm or '无'}\n\n"
         "JSON 字段要求：\n"
-        "title：标题必须是12-18字的简体中文总结标题，理想约15字；必须由你基于新闻标题/摘要/原文摘录重新概括，不得直接照抄新闻原始标题；不得机械截断长标题；必须包含具体事件关键词；不要加“每日新闻｜”前缀，不得仅为“每日新闻”，不得出现日文假名；不得以“如/如果/若/一旦”等条件词开头，不能只写半句条件，必须写清新闻动作或结果。\n"
+        "title：简体中文，目标12-16字、最多18字；写最重要且已核实的新动作或结果，保留关键归因、疑似或计划状态。\n"
         "body：正文必须通顺，必须严格使用下面 4 个中文字段标签，不得增加字段，不得使用旧标签“原文标题/要点摘要/新闻内容/点评/发布时间”：\n"
         "内容：\n"
-        f"<{content_length}，但必须完整说明材料支持的核心事件，不得为了凑字补写事实。先用完整导语写清主体、动作和对象，再补材料已有的时间、地点、关键数据、原因或背景、当前结果；不能仅剩评论、背景或尾段，不能要求读者看标题才能理解。按事件因果或时间顺序自然衔接，不堆砌网页导航、栏目名、浏览器升级提示、来源页噪声；不得写站内推荐/相关阅读/下一篇文章标题，例如“权威数读”“新华视点”“记者手记”“特色产业赋能”“中国摩托加速”；不写未经证实的细节，不写“目前可以确认的信息主要来自”等模板句>\n\n"
+        f"<{content_length}，事实叙述独立成文，不靠标题或评价补全。>\n\n"
         "评价：\n"
-        f"<{comment_length}，放在完整事实叙述之后；就该事件的具体利益、影响或责任表达一个有事实依据的判断，不写个人感受、口号和泛泛而谈；评价不得替代、压缩或重复事实叙述；不能只写信息不足或等待后续；不得套用与新闻主题无关的 AI/版权/经贸/供应链等模板>\n\n"
+        f"<{comment_length}，写一条本事件特有的影响或责任判断，不套用行业模板>\n\n"
         "日期：YYYY-MM-DD\n\n"
         "来源：来源名称（不要写网址）\n"
         "发布时间只用于正文的“日期”栏，不等于事件发生时间。内容中的事件日期须有原文明确日期证据；"
-        "不得自动以发布时间起笔，不得把星期几或“昨天”自行换算为日期；证据不足时保留原文时间表达或不写事件日期。\n"
+        "不以发布时间起笔，不把星期几或昨天推算成日期。标题和叙述不用今日、昨日、明日；缺明确日期时保留原文星期或省略时间。\n"
         f"{body_length}"
         f"{_daily_news_evaluation_viewpoint_instruction(evaluation_viewpoint)}"
-        "先阅读并基于已给事实/原文摘录再给判断，不得推测，不煽动对立、不使用攻击性语言、不做情绪化带节奏表述。\n"
-        "可提示风险与影响，但不得夸大、不得杜撰未提供事实；不得写“这类新闻适合先看事实，再看影响”、"
-        "“接下来可以重点关注权威更新、执行细节和各方反馈”等空泛方法论句式。\n"
+        "不煽动对立或使用攻击性语言。\n"
         "topics（数组，3-8个话题词）：必须包含“每日新闻”。不要把 topics 写进 body。\n"
         "image_event（字符串，必须在本次写稿调用中一同生成）：第一完整句必须逐字复制body“内容”的第一完整事实句，"
         "包括主体、动作、对象、限定词、否定、引号和句末标点，不得截成主体前缀或改写。"
-        "第二句描述一个明确标注为“概念示意”的editorial单场景构图，第一句仅为事实锚点，不是要求将每项事实都画出。"
-        "画面描述仍须保留body中原样的具体主体称谓、姓名或机构，并表达已证实的核心动作或状态，不得改成无名官员或只剩一张信纸；"
-        "角色、信件等同义表达只在原文明确支持时使用。若场景提及在X发声或致信等表达渠道，必须有原文支持，不得换成现场讲话；"
-        "来源在X发声不要求画出X界面或重复渠道，只表达已证实立场的概念示意也可以。构图、侧影和平涂背景不要求与正文逐字相同。"
-        "明确已证实的地点与物体状态；远海/近岸、受损/完好、取消或计划/已实施不能混淆。"
-        "只选择与新闻主事件直接相关的一个时刻；背景简洁，其他事实留在body，禁止把多个时间地点串成漫画。"
-        "人物可用非写实侧影或背影表达，未知身份和环境不补造；不要凭行业关键词添加道具或建筑。"
-        "各类新闻均可使用概念示意，不限于讲话；声明、警告、联名信或计划仅表达主体立场，采用纯色色面等非实景背景；"
-        "材料未明确支持时不得假定讲台、发布会、办公室或真实现场。不把警告画成事故、指控画成定论、监管画成审判；"
-        "可见动作不能把取消或计划变成完成，不得画已取消比赛的球员击球或观众观赛。"
-        "所有物面留白，用动作和状态表达而非屏幕、文字或抽象符号；不虚构人物、地点、伤亡或结果。"
-        "通常60-120字，完整句意优先，不按字数截断。不要写评价、海报文案；不要把image_event写进body，body仍须完整介绍事件。\n"
+        f"{drawing_format}"
+        "分隔符之前仅供核对；之后只写画面里看得见的对象和状态，不复述标题、指控、引语或统计。"
+        "分别表态只画一方；书面通信用无字文件，不假设会面；有争议的行为用物件示意，不复现现场。"
+        "飞机位置和飞行状态不明时分开展示独立图标，不复原现场；失踪或绑架只画空座等意象，不画受害人、关押、带离、获救或破坏细节。"
+        "法案已在某院通过时，用该院特征与表决通过的符号表现结果，不倒退到提案审议，不画成已生效。"
+        "有可靠外貌依据的具名公众人物可用可辨识编辑插画像；外貌不确定时画本文有据且独特的物件或地点，不猜脸。"
+        "先画明主体与关键对象的可见关系，遮掉背景仍能看懂事件。对比、风险、规则可用主体旁的无刻度符号表达，符号不充当现场。"
+        "只报道用量时，药物用独立图标，不能靠近水面或画出给药过程。"
+        "物件须保留与事件有关的轮廓和动作，不能只剩背景或摆设。地点仅作轮廓符号，不画地图点位、路线、连线或无据现场。"
+        "机构行为用对应机构的特征，不能用法庭代替议会。"
+        "无文字和标识；不要写评价或海报文案，也不要把image_event写进body。\n"
         f"{length_rules}"
     )
     if column == DAILY_WOW_CONTENT_TYPE:
@@ -4799,9 +5209,6 @@ def _daily_news_fact_based_comment(picked, context: str, subject: str) -> str:
             "现有公开信息显示，相关部门已对涉事人员采取处置并启动调查。"
             "后续更值得关注调查进展，以及企业与员工安全保障措施能否落实。"
         )
-
-    if any(word in raw for word in ("谈判", "会谈", "部长级")):
-        return _daily_news_safe_fact_comment(picked, context)
 
     if any(word in raw for word in ("参观见学", "青年参观", "青年干部", "外交礼品")):
         return (
@@ -5081,8 +5488,8 @@ def _daily_news_contextual_offline_body(picked, prompt_norm: str) -> str:
         with_title = f"{title_fact}。{content}".strip()
         content = with_title if len(with_title) <= 150 else _limit_daily_news_content(with_title)
     comment = _daily_news_fact_based_comment(picked, context, subject)
-    if _daily_news_comment_is_unsupported(comment, picked, content):
-        comment = _daily_news_safe_fact_comment(picked, content)
+    if _daily_news_comment_is_generic(comment) or _daily_news_comment_is_unsupported(comment, picked, content):
+        comment = ""
     body = (
         f"{_NEWS_SUMMARY_LABEL}{summary}\n"
         f"{_NEWS_CONTENT_LABEL}\n"
@@ -5168,6 +5575,9 @@ def _ensure_daily_news_sections(body: str, prompt_norm: str) -> str:
     text = _remove_generic_daily_news_comment(text)
     if _load_daily_news_body_json(text):
         return text
+    # A numeric rejection can send this body straight to a scoped patch,
+    # before the usual renderer has written real line breaks.
+    text = _normalize_news_section_breaks(text)
     if _extract_rendered_daily_news_body_fields(text):
         return text
     if (
@@ -5263,8 +5673,8 @@ def _review_daily_news_length(draft: dict[str, Any], picked, *, rewrite_count: i
     fields = _daily_news_body_quality_fields(str(draft.get("body") or ""))
     comment = _clean_daily_news_comment_value(fields.get("评价", ""), preserve_length=True)
     review = assess_news_length(fields.get("内容", ""), comment, draft, picked)
-    if not review["issue"] and (not comment or _daily_news_comment_is_generic(comment)):
-        review.update(issue="comment_generic" if comment else "comment_missing", status="needs_resummary")
+    if not review["issue"] and (issue := _daily_news_comment_issue(comment, fields.get("内容", ""))):
+        review.update(issue=issue, status="needs_resummary")
     if not review["issue"] and comment and not _daily_news_text_has_sentence_end(comment):
         review.update(issue="incomplete_comment", status="needs_resummary")
     if not review["issue"] and len(re.findall(r"[。！？!?]", comment)) > 1:
@@ -8145,6 +8555,7 @@ def _supervise_daily_news_candidates(
     progress_callback: DailyNewsProgressCallback | None,
     column: str = "daily_news",
     accepted_items: list[Any] | None = None,
+    ranking_day: date | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Rank validated candidates without reintroducing explicit rejections."""
     wow_column = column == DAILY_WOW_CONTENT_TYPE
@@ -8200,6 +8611,7 @@ def _supervise_daily_news_candidates(
         china_required=required_china_count,
         international_conflict_required=required_international_conflict_count,
     )
+    ranking_audit: dict[str, str] = {}
     if wow_column:
         system_prompt = daily_wow_selection_system_prompt(minimum_ranked_count)
         user_prompt = json.dumps(
@@ -8211,25 +8623,29 @@ def _supervise_daily_news_candidates(
             ensure_ascii=False,
         )
     else:
+        reference_day = (ranking_day or datetime.now(BEIJING_TZ).date()).isoformat()
         system_prompt = (
             "你是严格的新闻选题审校员。只基于给定候选信息工作，不补充事实。"
             "选择与用户关键词直接相关、时间新、可核验、事件明确且彼此不重复的候选；"
-            "优先保留有具体主体、动作、时间或数据的新闻，排除泛泛评论、旧闻、重复报道和信息不足项。"
+            "以 reference_date_beijing 为当天，按事件的新变化而非转载日期判断时效；优先有明确主体、动作与范围的报道，排除旧闻、评论和材料不足项。"
+            "同一事件优先首发或当事方公开材料。综合新闻优先兼顾民生、科技、财经、国际等题材；"
+            "当有同等可靠的替代稿时，前十条避免超过三条来自同一发布方或同一题材，不为配比降低事实门槛。"
             "必须仅返回 JSON 对象，不得输出 Markdown 或解释文字。"
             "JSON 格式：{\"ranked_ids\":[正整数...],\"rejected_ids\":[正整数...],\"reason\":\"不超过80字\"}。"
             "ranked_ids 是合格候选的去重排序；rejected_ids 必须列出重复或不合格项，拒选项不会补回。"
             "同一政策文件的不同条款应合为一个事件；不得选择已经入选事件的另一篇报道。"
         )
         system_prompt += (
-            f" Aim for {minimum_ranked_count} unique eligible ranked_ids. "
-            "If fewer qualify, explicitly reject the others; never retain a duplicate to fill the count. "
-            f"The final batch must include at least {required_international_conflict_count} "
-            "international conflict or geopolitical stories when marked true; rank those "
-            "traceable items before ordinary business stories."
+            f"交付目标 {minimum_ranked_count} 条不是 ranked_ids 的上限。请保留全部合格项，排在首选之后的用于生成或审核失败时递补。"
+            f"材料充足时，尽量保留约 {min(len(pool), minimum_ranked_count * 2)} 个独立合格事件。"
+            "多于交付目标不是拒选理由；真正不合格的须拒选，合格项不足时不降低标准或补重复。"
         )
+        if required_international_conflict_count:
+            system_prompt += f"本批至少选入 {required_international_conflict_count} 条可核验的国际争议；其余按正常选题排序。"
         user_prompt = json.dumps(
             {
                 "task": "为小红书每日新闻生成任务进行候选重排",
+                "reference_date_beijing": reference_day,
                 "keywords": prompt_hint or "综合当日重要新闻",
                 "requested_drafts": target_count,
                 "minimum_china_mainland_items": required_china_count,
@@ -8243,6 +8659,10 @@ def _supervise_daily_news_candidates(
             },
             ensure_ascii=False,
         )
+        ranking_audit = {
+            "reference_date_beijing": reference_day,
+            "ranking_input_sha256": hashlib.sha256(f"{system_prompt}\n{user_prompt}".encode("utf-8")).hexdigest(),
+        }
     try:
         result = generate_json(
             cfgs,
@@ -8294,21 +8714,43 @@ def _supervise_daily_news_candidates(
                 rejected=len(rejected_ids),
             )
             return [*chosen, *undecided, *tail], meta
-        raw_ids = result.get("ranked_ids")
-        ranked_indices: list[int] = []
-        if isinstance(raw_ids, list):
-            for value in raw_ids:
+        def candidate_ids(values):
+            if not isinstance(values, list):
+                return []
+            ids = []
+            for value in values:
                 try:
-                    index = int(value)
+                    index = int(str(value))
                 except (TypeError, ValueError):
                     continue
-                if 1 <= index <= len(pool) and index not in ranked_indices:
-                    ranked_indices.append(index)
-        rejected_indices = {
-            int(value) for value in (result.get("rejected_ids") or [])
-            if str(value).isdigit() and 1 <= int(value) <= len(pool)
-        }
+                if 1 <= index <= len(pool) and index not in ids:
+                    ids.append(index)
+            return ids
+
+        ranked_indices = candidate_ids(result.get("ranked_ids"))
+        rejected_indices = set(candidate_ids(result.get("rejected_ids")))
         ranked_indices = [index for index in ranked_indices if index not in rejected_indices]
+        recheck = {}
+        if (len(rejected_indices) == len(pool) == len(candidates)
+                and len(pool) >= target_count and daily_news_soft_preferences_enabled()):
+            recheck["initial_reason"] = _clip_text(str(result.get("reason") or ""), limit=160)
+            _emit_daily_news_progress(progress_callback, "模型审校候选", "warning",
+                                      reviewed=len(pool), ranked=0, reason=recheck["initial_reason"],
+                                      fallback="one_explicit_recheck")
+            try:
+                reconsidered = generate_json(
+                    cfgs, system_prompt=system_prompt + "上一轮整池未通过。按任务给出的日期独立逐项核对，只有明确合格的编号才放入 ranked_ids。",
+                    user_prompt=user_prompt, max_tokens=6000,
+                )
+                still_rejected = set(candidate_ids(reconsidered.get("rejected_ids")))
+                confirmed = [i for i in candidate_ids(reconsidered.get("ranked_ids")) if i not in still_rejected]
+                if confirmed:
+                    ranked_indices = confirmed
+                    rejected_indices.difference_update(confirmed)
+                    result = reconsidered
+                recheck["confirmed"] = len(confirmed)
+            except Exception as exc:
+                recheck["error"] = _clip_text(str(exc), limit=160)
         if not ranked_indices and not rejected_indices:
             raise RuntimeError("supervisor returned no usable ranked_ids")
         if len(ranked_indices) < minimum_ranked_count and not rejected_indices:
@@ -8328,6 +8770,8 @@ def _supervise_daily_news_candidates(
             "ranked_candidate_count": len(ranked_indices),
             "rejected_candidate_count": len(rejected_indices),
             "reason": _clip_text(str(result.get("reason") or ""), limit=160),
+            **ranking_audit,
+            **({"empty_pool_recheck": recheck} if recheck else {}),
         }
         _emit_daily_news_progress(
             progress_callback,
@@ -8335,6 +8779,10 @@ def _supervise_daily_news_candidates(
             "success",
             reviewed=len(pool),
             ranked=len(ranked_indices),
+            rejected=len(rejected_indices),
+            reason=meta["reason"],
+            recheck=recheck,
+            **ranking_audit,
         )
         return chosen, meta
     except Exception as exc:
@@ -8378,6 +8826,7 @@ def _supervise_daily_news_candidates(
             "status": "fallback_local_ranking",
             "reviewed_candidate_count": len(pool),
             "error": message,
+            **ranking_audit,
         }
 
 
@@ -8549,6 +8998,11 @@ def _prepare_daily_news_candidate(
     else:
         picked, lookup_meta, focus_meta, prepared_dedupe_item = prepared
 
+    # Feed the same article-only material to the writer, title fallback and evidence checker.
+    article = re.split(r"\s+推荐阅读\s+", str(picked.content or ""), maxsplit=1)
+    if len(article) == 2:
+        picked = replace(picked, content=article[0].rstrip())
+
     if not single_material_mode and _daily_news_source_is_multi_story(picked):
         _emit_daily_news_progress(
             progress_callback, "原文核验", "skipped",
@@ -8684,10 +9138,12 @@ def _prepare_daily_news_candidate(
         )
 
     image_event_audit = {"writer_value": str(draft.get("image_event") or "")}
+    required_rate_claims: set[tuple[str | None, str, str]] = set()
 
-    def review_draft(candidate: dict[str, Any], *, locked_scope: str = "") -> tuple[dict[str, Any], str]:
+    def review_draft(candidate: dict[str, Any], *, locked_scope: str = "",
+                     previous_title: str = "") -> tuple[dict[str, Any], str]:
         locked_text = ({key: deepcopy(candidate.get(key)) for key in ("title", "body", "topics")}
-                       if locked_scope in {"scene", "comment"} else None)
+                       if locked_scope in {"scene", "comment", "title"} else None)
         record = {"attempt": len(review_attempts) + 1,
                   "stage": "writer" if not review_attempts else "rewrite",
                   "raw_draft": deepcopy(candidate), "reason": "", "error": ""}
@@ -8712,10 +9168,13 @@ def _prepare_daily_news_candidate(
             candidate["title"] = _normalize_daily_news_title(
                 picked.title or picked.description or prompt_norm, picked, prompt_norm
             )
+        raw_title = _clean_daily_news_title_candidate(candidate.get("title", ""))
         candidate["title"] = _normalize_daily_news_title(
             candidate.get("title", ""), picked, prompt_norm,
             max_len=daily_wow_title_max_len() if wow_column else 18,
         )
+        if not wow_column and len(raw_title) > 18 and raw_title.startswith(candidate["title"]):
+            candidate["title"] = raw_title
         if wow_column:
             candidate["title"] = daily_wow_display_title(
                 candidate.get("title", ""), max_len=daily_wow_title_max_len()
@@ -8752,8 +9211,22 @@ def _prepare_daily_news_candidate(
             candidate.update(locked_text)
         issue = (
             _daily_wow_quality_issue(candidate.get("title", ""), candidate.get("body", ""), prompt_norm)
-            if wow_column else _daily_news_quality_issue(candidate.get("title", ""), candidate.get("body", ""), prompt_norm)
+            if wow_column else "title_too_long" if len(candidate["title"]) > 18
+            else _daily_news_quality_issue(candidate.get("title", ""), candidate.get("body", ""), prompt_norm)
         )
+        revised_title = previous_title if issue == "title_too_long" else ""
+        if issue == "headline_overclaim" and not wow_column:
+            lead = re.split(r"[。！？!?]", _daily_news_body_quality_fields(candidate["body"]).get("内容", ""), maxsplit=1)[0]
+            if re.search(r"基本(?:年薪|工资|薪资|薪酬)|底薪", lead):
+                revised_title = re.sub(r"(?<!基本)年薪", "基本年薪", candidate["title"], count=1)
+            elif (point := _RATE_POINT_HEADLINE.search(candidate["title"])) and any(
+                action in candidate["title"] and action in lead for action in ("上调", "下调")
+            ):
+                revised_title = candidate["title"][:point.start("tail")]
+        if (revised_title and revised_title != candidate["title"] and len(revised_title) <= 18
+                and not _daily_news_quality_issue(revised_title, candidate["body"], prompt_norm)):
+            record["title_corrected_from"] = candidate["title"]
+            candidate["title"], issue = revised_title, ""
         if not issue and not wow_column and _daily_news_lead_lacks_headline_anchor(candidate["title"], candidate["body"]):
             issue = "missing_lead_event"
         if not issue and not wow_column and _daily_news_content_is_too_thin(candidate["body"], picked):
@@ -8766,12 +9239,22 @@ def _prepare_daily_news_candidate(
                 fields = _daily_news_body_quality_fields(candidate["body"])
                 if all(fields.get(key) for key in ("内容", "日期", "来源")):
                     issue = length_issue
-            issue = issue or length_issue
+            if not staged and issue == "headline_overclaim":
+                issue = length_issue or issue
+            else:
+                issue = issue or length_issue
+        if not issue and required_rate_claims:
+            text = _daily_news_body_quality_fields(candidate["body"]).get("内容", "")
+            missing = required_rate_claims - _daily_news_numeric_claims(text)
+            if missing:
+                issue = "missing_verified_rate_change"
+                record["missing_verified_rate_claims"] = sorted(missing, key=repr)
         if staged and not issue and evidence_bundle is not None:
             from src.workflow.news_evidence import review_numeric_claims
             claims = review_numeric_claims(_daily_news_body_quality_fields(candidate["body"]).get("内容", ""), evidence_bundle)
             if claims:
                 issue = claims[0].code
+                record["unsupported_numeric_clauses"] = list(dict.fromkeys(claim.clause for claim in claims))
         if stage_runtime and not issue:
             accepted_text = {key: candidate.get(key) for key in ("title", "body", "topics")}
             stage_runtime.call("text_approved", {"source":asdict(picked),"text":accepted_text},
@@ -8781,17 +9264,29 @@ def _prepare_daily_news_candidate(
         if staged and not issue:
             pipeline_progress("text_approved")
         if not issue and not wow_column and (auto_image_enabled or str(candidate.get("image_event") or "").strip()):
-            candidate["image_event"] = _to_simplified_common(_normalize_daily_news_image_event(
-                str(candidate.get("image_event") or ""), picked=picked,
-                title=str(candidate.get("title") or ""), body=str(candidate.get("body") or ""),
-                prompt_norm=prompt_norm, audit=image_event_audit,
-            ))
-            attempt = {key: value for key, value in image_event_audit.items() if key != "attempts"}
-            image_event_audit.setdefault("attempts", []).append(attempt)
+            for field in ("image_event", "image_event_alternate"):
+                proposed = candidate.get(field)
+                if field == "image_event_alternate":
+                    proposed = _daily_news_alternate_scene(proposed, candidate.get("alternate_evidence"), candidate["body"])
+                    if not proposed:
+                        break
+                attempt = {}
+                normalized = _to_simplified_common(_normalize_daily_news_image_event(
+                    str(proposed or ""), picked=picked, title=candidate["title"], body=candidate["body"],
+                    prompt_norm=prompt_norm, audit=attempt,
+                ))
+                image_event_audit.setdefault("attempts", []).append(attempt)
+                if field == "image_event" or (normalized and attempt.get("accepted")):
+                    candidate["image_event"] = normalized
+                    image_event_audit.update(attempt)
+                if normalized and attempt.get("accepted"):
+                    if field == "image_event_alternate":
+                        image_event_audit["repair_strategy"] = "writer_alternate"
+                    break
             candidate["image_event_audit"] = image_event_audit
             if not image_event_audit.get("accepted") or not candidate["image_event"]:
                 issue = "image_scene_unverified"
-                if image_event_audit.get("reason") == "missing_source_subject_action":
+                if image_event_audit.get("reason") in {"missing_source_subject_action", "unsupported_medication_delivery"}:
                     repaired = _repair_daily_news_scene_from_facts(
                         candidate, picked=picked, prompt_norm=prompt_norm, audit=image_event_audit,
                     )
@@ -8800,7 +9295,7 @@ def _prepare_daily_news_candidate(
                         issue = ""
                         _emit_daily_news_progress(
                             progress_callback, "场景定向修复", "success",
-                            candidate_index=candidate_index, reason="accepted_fact_concept",
+                            candidate_index=candidate_index, reason=image_event_audit["repair_strategy"],
                         )
         record.update({"reason": issue, "reviewed_draft": deepcopy(candidate)})
         return candidate, issue
@@ -8812,52 +9307,89 @@ def _prepare_daily_news_candidate(
         draft = _source_grounded_single_material_draft(picked, prompt_norm, preserve_length=not wow_column)
         draft, quality_issue = review_draft(draft)
     repairable_issues = {
-        "thin_content", "missing_lead_event", "generic_title", "generic_body",
-        "bad_body_language", "unsupported_numeric_claim", "image_scene_unverified",
+        "thin_content", "missing_lead_event", "generic_title", "title_too_long", "headline_overclaim", "generic_body",
+        "bad_title_language", "bad_body_language", "unsupported_numeric_claim", "ambiguous_stat_base", "image_scene_unverified",
         "content_too_long", "comment_too_long", "body_too_long",
-        "incomplete_comment", "comment_multiple_sentences", "comment_missing", "comment_generic",
+        "incomplete_comment", "comment_multiple_sentences", "comment_missing", "comment_generic", "comment_overclaim",
     }
-    if staged and quality_issue in repairable_issues:
+    numeric_feedback = ""
+    if quality_issue == "unsupported_numeric_claim":
+        from src.workflow.news_evidence import _clauses
+
+        content = _daily_news_body_quality_fields(str(draft.get("body") or "")).get("内容", "")
+        source_numbers = _daily_news_numeric_claims(_daily_news_context_text(picked))
+        unsupported = {claim for claim in _daily_news_numeric_claims(content)
+                       if claim[0] is None or claim not in source_numbers}
+        clauses = review_attempts[-1].get("unsupported_numeric_clauses") or list(dict.fromkeys(
+            clause.strip() for clause in _clauses(content) if _daily_news_numeric_claims(clause) & unsupported
+        ))
+        review_attempts[-1]["unsupported_numeric_clauses"] = clauses
+        numeric_feedback = "\n未得到材料支持的数量或统计口径：" + json.dumps(
+            {"正文中的未通过分句": clauses, "未匹配数值/单位/限定": sorted(unsupported, key=repr)}, ensure_ascii=False,
+        ) + "。只修这些分句的主体、数值、口径或状态；非关键且无法核验的数字可删。\n"
+        lead = re.split(r"[。！？!?]", content, maxsplit=1)[0]
+        required_rate_claims = {
+            claim for claim in _daily_news_numeric_claims(lead) & source_numbers
+            if claim[1] in {"percentage_point", "percentage_range"}
+        }
+        if required_rate_claims:
+            numeric_feedback += (
+                f"首句的已核验幅度或区间必须保留：{json.dumps(sorted(required_rate_claims, key=repr), ensure_ascii=False)}。"
+                "保留原统计对象和限定，不能改成仅说‘上调’或把区间写成单值。\n"
+            )
+        if any(unit == "dominant_origin" for _, unit, _ in unsupported):
+            numeric_feedback += "来源比例偏高只表示相对基准偏离；原文未说明占多数时，不用‘主要来自’。\n"
+        if any(unit == "account_share" for _, unit, _ in unsupported):
+            numeric_feedback += "account_share 是账号占比。若原文统计受访儿童，应写多少比例的儿童曾有账号被停用，不要改成多少比例的账号被停用。\n"
+        quoted = {(value, bound) for value, unit, bound in unsupported if unit == "quoted_message"}
+        if quoted:
+            numeric_feedback += "quoted_message 表示实际引用或公开的数量。若原文数字仅指聊天记录总量，分开写总量与实际摘引范围，不写成全部被引用。\n"
+            totals = sorted({(value, bound) for value, unit, bound in source_numbers
+                             if unit == "message_total" and (value, bound) in quoted}, key=repr)
+            if totals:
+                numeric_feedback += "原文同数值只支持这些消息总量：" + json.dumps(totals, ensure_ascii=False) + "；分别写明消息总量与从中摘引片段。\n"
+    single_field_issues = {"image_scene_unverified", "headline_overclaim"}
+    use_scoped_repair = staged or quality_issue in single_field_issues
+    if use_scoped_repair and quality_issue in repairable_issues:
         from src.workflow.news_repairs import repair_draft, repair_scope
         used_scopes: set[str] = set()
-        while quality_issue in repairable_issues:
+        while quality_issue in repairable_issues and (staged or quality_issue in single_field_issues):
             scope = repair_scope(quality_issue)
+            review_scope = "title" if quality_issue == "headline_overclaim" else scope
             budget_scope = "scene" if scope == "scene" else "text"
             if budget_scope in used_scopes:
                 break
             used_scopes.add(budget_scope)
             pipeline_progress("repairing")
             _emit_daily_news_progress(progress_callback, "定向修复", "in_progress",
-                                      candidate_index=candidate_index, reason=quality_issue, scope=scope)
+                                      candidate_index=candidate_index, reason=quality_issue, scope=review_scope)
+            attempt_count = len(review_attempts)
             try:
                 def generate_patch(**kwargs):
                     invoke = lambda: model_queues.submit_llm(generate_json,cfgs,**kwargs,max_tokens=3000).result()
                     return stage_runtime.call("repair_"+scope,kwargs,invoke) if stage_runtime else invoke()
-                draft = repair_draft(draft,quality_issue,source_prompt=news_prompt,generate_patch=generate_patch)
+                guidance = (_daily_news_evaluation_viewpoint_instruction(viewpoint_norm)
+                            if scope == "comment" else news_prompt + numeric_feedback)
+                draft = repair_draft(draft, quality_issue, source_prompt=guidance, generate_patch=generate_patch)
                 if budget_scope == "text":
                     rewrite_count = 1
                 image_event_audit["rewrite_value"] = str(draft.get("image_event") or "")
-                draft, quality_issue = review_draft(draft, locked_scope=scope)
+                draft, quality_issue = review_draft(draft, locked_scope=review_scope)
             except CancelledError:
                 return stopped_result(draft,paths=[Path(path) for path in asset_paths],copy_result_assets=copy_assets)
             except Exception as exc:
                 rewrite_error = str(exc)
+                if len(review_attempts) == attempt_count:
+                    review_attempts.append({"attempt": attempt_count + 1, "stage": f"repair_{scope}",
+                                            "raw_draft": deepcopy(draft)})
+                review_attempts[-1].update(reason=quality_issue, error=rewrite_error)
                 break
-    if not staged and quality_issue in repairable_issues and not wow_column:
+    if not use_scoped_repair and quality_issue in repairable_issues and not wow_column:
         _emit_daily_news_progress(
             progress_callback, "质量复核", "in_progress",
             draft_index=candidate_index, target=target_count,
             candidate_index=candidate_index, reason=f"rewrite_once:{quality_issue}",
         )
-        numeric_feedback = ""
-        if quality_issue == "unsupported_numeric_claim":
-            content = _daily_news_body_quality_fields(str(draft.get("body") or "")).get("内容", "")
-            unsupported = _daily_news_numeric_claims(content) - _daily_news_numeric_claims(_daily_news_context_text(picked))
-            numeric_feedback = (
-                "\n未得到材料支持的数量（数值、单位、限定）："
-                + json.dumps(sorted(unsupported, key=repr), ensure_ascii=False)
-                + "。请核对原文并重新总结相关事实，不得自行推算、补造精确人数或直接删除整句。\n"
-            )
         repair_prompt = (
             f"{news_prompt}\n上一版未通过质量检查（{quality_issue}）。请重新写一版，只使用上述原始材料中的事实。"
             "内容第一句必须交代主体、动作和对象，不能从评价或影响起笔；材料充分时把关键事实写完整，"
@@ -8880,7 +9412,7 @@ def _prepare_daily_news_candidate(
             ).result()
             if isinstance(rewritten, dict) and not rewritten.get("_fallback_error"):
                 image_event_audit["rewrite_value"] = str(rewritten.get("image_event") or "")
-                draft, quality_issue = review_draft(rewritten)
+                draft, quality_issue = review_draft(rewritten, previous_title=str(draft.get("title") or ""))
             elif isinstance(rewritten, dict):
                 rewrite_error = str(rewritten.get("_fallback_error") or "")
                 review_attempts.append({"attempt": len(review_attempts) + 1, "stage": "rewrite",
@@ -8989,6 +9521,13 @@ def _prepare_daily_news_candidate(
                 "visual_plan": wow_visual_plan,
             }
         )
+    else:
+        alternate_scene, alternate_evidence = (draft.get(key) for key in ("image_event_alternate", "alternate_evidence"))
+        alternate_scene = _daily_news_alternate_scene(alternate_scene, alternate_evidence, post.body)
+        if alternate_scene:
+            post.platform["news"]["image_alternate"] = {
+                "scene": alternate_scene.strip(), "evidence": alternate_evidence.strip(),
+            }
 
     resolved_assets = [Path(p) for p in asset_paths]
     effective_copy_assets = copy_assets
@@ -9182,12 +9721,14 @@ def _run_parallel_daily_news_candidates(
     column: str = "daily_news",
     post_saved_callback: Callable[[Post], None] | None = None,
     stage_runtime: Any = None,
+    ranking_day: date | None = None,
 ) -> list[Post]:
     """Run candidate preparation in two lanes and accept results in order."""
     # Re-assert the protected editorial lane after any LLM reordering. This
     # keeps conflict candidates from waiting behind ordinary stories and
     # avoids spending image calls before the required lane is filled.
     performance_policy = performance_policy or PerformancePolicy.from_environment()
+    ranking_day = ranking_day or datetime.now(BEIJING_TZ).date()
     speed_first = performance_policy.is_speed_first
     wow_column = column == DAILY_WOW_CONTENT_TYPE
     if wow_column:
@@ -9195,6 +9736,9 @@ def _run_parallel_daily_news_candidates(
         # happened before generation.
         required_china_count = 0
         required_international_conflict_count = 0
+    ordered_overlap = (not speed_first and not wow_column and auto_image_enabled
+                       and not single_material_mode and target_count > 1
+                       and not required_china_count and not required_international_conflict_count)
     picks = (
         _prioritize_all_daily_news_conflicts(list(picks))
         if required_international_conflict_count
@@ -9277,10 +9821,7 @@ def _run_parallel_daily_news_candidates(
         llm_provider=llm_provider,
     ) as model_queues:
         if stage_runtime is not None:
-            from src.workflow.model_capacity import ModelCapacityStore
-            model_queues.pipeline_version = "staged_v2"
-            model_queues.stage_runtime = stage_runtime
-            model_queues.capacity = ModelCapacityStore(stage_runtime.store.store)
+            stage_runtime.bind_queues(model_queues)
         workers = ThreadPoolExecutor(
             max_workers=coordinator_workers,
             thread_name_prefix="redbook-candidate",
@@ -9289,8 +9830,22 @@ def _run_parallel_daily_news_candidates(
         stop_reason = ""
         coordinator_error: BaseException | None = None
 
+        def prepare_ranked_candidate(**kwargs):
+            if model_queues.stopped:
+                raise CancelledError("ranked candidate stopped before preparation")
+            try:
+                result = _prepare_daily_news_candidate(**kwargs)
+            except Exception as exc:
+                if confirmed_capacity_exhausted(exc):
+                    model_queues.request_stop()
+                raise
+            if result.status not in {"success", "cancelled"} and confirmed_capacity_exhausted(result.error):
+                model_queues.request_stop()
+            return result
+
         def submit_candidate(**kwargs):
-            future = workers.submit(contextual_callback(_prepare_daily_news_candidate), **kwargs)
+            prepare = prepare_ranked_candidate if ordered_overlap else _prepare_daily_news_candidate
+            future = workers.submit(contextual_callback(prepare), **kwargs)
             submitted_futures.append(future)
             return future
 
@@ -9315,7 +9870,7 @@ def _run_parallel_daily_news_candidates(
                 )))
             )
 
-        def results_in_order(futures):
+        def results_in_order(futures, *, first_only=False):
             nonlocal provider_capacity_error
             buffered: dict[Any, _DailyNewsCandidateResult] = {}
             next_index = 0
@@ -9328,22 +9883,28 @@ def _run_parallel_daily_news_candidates(
                         candidate_index=0, status="cancelled", reason="model_work_stopped",
                     )
                 except Exception as exc:
+                    stopped_elsewhere = model_queues.stopped and not (
+                        ordered_overlap and confirmed_capacity_exhausted(exc))
                     result = _DailyNewsCandidateResult(
                         candidate_index=0,
-                        status="cancelled" if model_queues.stopped else "failed",
-                        reason="model_work_stopped" if model_queues.stopped else "candidate_worker_failed",
+                        status="cancelled" if stopped_elsewhere else "failed",
+                        reason="model_work_stopped" if stopped_elsewhere else "candidate_worker_failed",
                         error=str(exc),
                     )
-                if model_queues.stopped and result.status not in {"success", "cancelled"}:
+                capacity_failure = result.status not in {"success", "cancelled"} and (
+                    ordered_overlap or not model_queues.stopped) and confirmed_capacity_exhausted(result.error)
+                if model_queues.stopped and not capacity_failure and result.status not in {"success", "cancelled"}:
                     result = replace(result, status="cancelled", reason="model_work_stopped")
                 buffered[future] = result
-                if result.status not in {"success", "cancelled"} and confirmed_capacity_exhausted(result.error):
+                if capacity_failure:
                     provider_capacity_error = _daily_news_llm_unavailable_reason(result.error)
                     stop_candidates("provider_capacity_exhausted")
                 while next_index < len(futures) and futures[next_index] in buffered:
                     result = buffered.pop(futures[next_index])
                     next_index += 1
                     yield result
+                    if first_only and not provider_capacity_error:
+                        return
 
         def retain_unselected_result(result: _DailyNewsCandidateResult) -> None:
             post = result.post
@@ -9421,6 +9982,7 @@ def _run_parallel_daily_news_candidates(
                             0, required_international_conflict_count - accepted_conflict_count),
                         progress_callback=progress_callback, column=column,
                         accepted_items=accepted_items,
+                        ranking_day=ranking_day,
                     )
                     selection_meta = base_meta.setdefault("selection_pool", {})
                     selection_meta.setdefault("refill_supervisor_reviews", []).append(refill_review)
@@ -9436,11 +9998,14 @@ def _run_parallel_daily_news_candidates(
                         original_conflict_by_index[index] = _daily_news_conflict_signal(item)
                         conflict_by_index[index] = original_conflict_by_index[index]
                         pending_indices.append(index)
-                if speed_first:
-                    # Keep the coordinator window full. The two model queues
-                    # remain the actual provider-level concurrency boundary.
-                    coordinator_limit = coordinator_workers
+                if speed_first or ordered_overlap:
+                    # Count finished ranks against remaining slots, not active workers.
+                    coordinator_limit = (coordinator_workers if speed_first
+                                         else min(coordinator_workers, target_count - len(posts)))
                     while pending_indices and len(in_flight) < coordinator_limit:
+                        if ordered_overlap and (model_queues.stopped or (in_flight and in_flight[0].done())
+                                                or sum(not f.done() for f in in_flight) >= 2):
+                            break
                         batch_indices = _daily_news_candidate_batch_indices(
                             pending_indices,
                             accepted_conflict_count=accepted_conflict_count,
@@ -9477,9 +10042,21 @@ def _run_parallel_daily_news_candidates(
                         )
                     if not in_flight:
                         break
-                    done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
-                    futures = list(done)
-                    in_flight = [future for future in in_flight if future not in done]
+                    if ordered_overlap:
+                        if (pending_indices and len(in_flight) < coordinator_limit
+                                and not model_queues.stopped and not in_flight[0].done()):
+                            # A later rank may finish first. Refill its lane without
+                            # accepting it ahead of a slower, higher-ranked candidate.
+                            active = [f for f in in_flight if not f.done()]
+                            if len(active) >= 2:
+                                wait(active, return_when=FIRST_COMPLETED)
+                            continue
+                        futures = in_flight[:]
+                        in_flight.pop(0)
+                    else:
+                        done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
+                        futures = list(done)
+                        in_flight = [future for future in in_flight if future not in done]
                 else:
                     batch_indices = _daily_news_candidate_batch_indices(
                         pending_indices,
@@ -9521,7 +10098,7 @@ def _run_parallel_daily_news_candidates(
                         )
                         for index, picked in batch
                     ]
-                for result in results_in_order(futures):
+                for result in results_in_order(futures, first_only=ordered_overlap):
                     if (
                         len(posts) >= target_count
                         and accepted_conflict_count >= required_international_conflict_count
@@ -9553,8 +10130,7 @@ def _run_parallel_daily_news_candidates(
                             continue
                         retired_indices.add(result.candidate_index)
                         if result.status == "skipped":
-                            if not result.failed_post_saved:
-                                skipped_quality_count += 1
+                            skipped_quality_count += 1
                         else:
                             failed_count += 1
                             if result.reason not in {"image_generation_abandoned", "image_generation_failed"} and result.error:
@@ -9862,6 +10438,7 @@ def create_daily_news_posts(
     post_saved_callback: Callable[[Post], None] | None = None,
     generation_pipeline_version: str = "legacy",
     stage_context: Any = None,
+    ranking_day: date | None = None,
 ) -> list[Post]:
     """
     Special workflow for title="每日新闻".
@@ -9874,6 +10451,9 @@ def create_daily_news_posts(
     delivery with the 反差 selection, playful comment and clean-illustration
     rules from the column design.
     """
+    if ranking_day is not None and (type(ranking_day) is not date or not news_materials_file or single_news_material_file):
+        raise ValueError("a fixed ranking day requires an explicit multi-article material snapshot")
+    ranking_day = ranking_day or datetime.now(BEIJING_TZ).date()
     column_norm = daily_wow_normalize_column(column)
     wow_column = column_norm == DAILY_WOW_CONTENT_TYPE
     performance_policy = (
@@ -9980,6 +10560,7 @@ def create_daily_news_posts(
         required_international_conflict_count=required_international_conflict_count,
         progress_callback=progress_callback,
         column=column_norm,
+        ranking_day=ranking_day,
     )
     base_meta = dict(base_meta)
     selection_pool = base_meta.get("selection_pool")
@@ -10061,6 +10642,7 @@ def create_daily_news_posts(
         discovery=discovery,
         column=column_norm,
         post_saved_callback=post_saved_callback,
+        ranking_day=ranking_day,
         **({"stage_runtime":stage_runtime} if stage_runtime is not None else {}),
     )
     # The runner may ask the discovery session for more candidates after a

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Iterable
 import urllib.parse
 
@@ -21,6 +22,19 @@ TRACKING_QUERY_NAMES = {
 def news_history_dedupe_enabled() -> bool:
     raw = (os.getenv("NEWS_HISTORY_DEDUPE") or "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+_ENGLISH_NUMBER_HEAD = re.compile(
+    r"^([a-z][^,;:\n]{20,}?(?:[$£€]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?%))"
+    r"(?=\s*(?:$|[,;:–—]|\b(?:after|and|amid|while)\b))", re.I,
+)
+
+
+def same_numeric_headline_claim(left: str, right: str) -> bool:
+    """Match the same quantified headline before a publisher-specific suffix."""
+    a = _ENGLISH_NUMBER_HEAD.match(left.strip())
+    b = _ENGLISH_NUMBER_HEAD.match(right.strip())
+    return bool(a and b and len(a[1].split()) >= 7 and a[1].casefold().split() == b[1].casefold().split())
 
 
 def normalize_news_url_key(url: str | None) -> str:

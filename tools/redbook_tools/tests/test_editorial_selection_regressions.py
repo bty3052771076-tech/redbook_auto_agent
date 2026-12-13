@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +12,7 @@ from apps.cli import _agent_ai_digest_policy_defaults
 from src.ai_digest import generate as digest_generate
 from src.ai_digest.models import AIUpdateItem
 from src.config import LLMConfig
-from src.news.daily_news import NewsItem
+from src.news.daily_news import NewsItem, parse_manual_news_materials
 from src.storage.models import Post
 from src.workflow import create_post
 from src.workflow.news_discovery import news_key
@@ -29,6 +29,15 @@ def candidate(title: str, slug: str) -> NewsItem:
 
 def configs():
     return [LLMConfig(model="editorial-test", api_key="test-only", base_url="https://invalid.example")]
+
+
+def test_manual_article_preserves_evidence_paragraphs_without_changing_labels():
+    content = "第一段说明试行对象。\n\n第二段说明豁免范围。"
+    item, = parse_manual_news_materials(json.dumps(
+        [{"title": "公交  服务调整", "source": "城市  报刊", "content": content}],
+    ))
+    assert item.content == content
+    assert item.title == "公交 服务调整" and item.source == "城市 报刊"
 
 
 @pytest.mark.parametrize("ranked_ids,rejected_ids,wanted", [
@@ -57,6 +66,101 @@ def test_explicit_rejections_never_reenter_ordinary_news_pool(
     assert [item.url.rsplit("/", 1)[-1] for item in selected] == wanted
     assert meta["status"] == "success"
     assert meta["rejected_candidate_count"] == len(rejected_ids)
+
+
+def test_supervisor_requests_eligible_reserves_beyond_delivery_count(monkeypatch):
+    monkeypatch.setenv("NEWS_LLM_SUPERVISOR_ENABLED", "1")
+    items = [candidate(f"地方公布第{i}份独立通报", str(i)) for i in range(1, 6)]
+
+    def review(*args, **kwargs):
+        prompt = kwargs["system_prompt"]
+        assert "交付目标 2 条不是 ranked_ids 的上限" in prompt
+        assert "生成或审核失败时递补" in prompt and "尽量保留约 4 个独立合格事件" in prompt
+        return {"ranked_ids": [1, 2, 3, 4], "rejected_ids": [5]}
+
+    monkeypatch.setattr(create_post, "generate_json", review)
+    selected, meta = create_post._supervise_daily_news_candidates(
+        items, cfgs=configs(), prompt_hint="", target_count=2, required_china_count=0, progress_callback=None,
+    )
+    assert selected == items[:4]
+    assert meta["rejected_candidate_count"] == 1
+
+
+@pytest.mark.parametrize("reply,confirmed", [
+    ({"ranked_ids": [2, 3], "rejected_ids": [3]}, [2]),
+    ({"ranked_ids": [True, 1.5, 99], "rejected_ids": []}, []),
+    (TimeoutError("provider unavailable"), []),
+])
+def test_ordinary_supervisor_rechecks_one_empty_pool_without_reviving_other_rejections(monkeypatch, reply, confirmed):
+    monkeypatch.setenv("NEWS_LLM_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("DAILY_NEWS_SELECTION_POLICY", "soft")
+    items = [candidate(f"第{i}家机构公布措施", str(i)) for i in (1, 2, 3)]
+    calls = []
+
+    def review(*_, **kwargs):
+        calls.append(kwargs)
+        assert json.loads(kwargs["user_prompt"])["reference_date_beijing"]
+        if len(calls) == 1:
+            return {"ranked_ids": [], "rejected_ids": [1, 2, 3], "reason": "首次均拒选"}
+        assert len(calls) == 2 and "上一轮整池未通过" in kwargs["system_prompt"]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(create_post, "generate_json", review)
+    selected, meta = create_post._supervise_daily_news_candidates(
+        items, cfgs=configs(), prompt_hint="", target_count=2, required_china_count=0, progress_callback=None,
+    )
+    assert len(calls) == 2
+    assert selected == [items[i - 1] for i in confirmed]
+    assert meta["rejected_candidate_count"] == 3 - len(confirmed)
+    assert meta["empty_pool_recheck"]["initial_reason"] == "首次均拒选"
+
+
+@pytest.mark.parametrize("minimum", [0, 2])
+def test_conflict_preference_does_not_override_general_news_mix(monkeypatch, minimum):
+    prompts = []
+
+    def review(*args, **kwargs):
+        prompts.append(kwargs["system_prompt"])
+        return {"ranked_ids": [1, 2], "rejected_ids": []}
+
+    monkeypatch.setenv("NEWS_LLM_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setattr(create_post, "generate_json", review)
+    create_post._supervise_daily_news_candidates(
+        [candidate("港口启用救援设施", "first"), candidate("企业公开新退款规则", "second")],
+        cfgs=configs(), prompt_hint="", target_count=2, required_china_count=0,
+        required_international_conflict_count=minimum, progress_callback=None,
+    )
+    assert "优先兼顾民生、科技、财经、国际" in prompts[0]
+    assert ("本批至少选入 2 条" in prompts[0]) == bool(minimum)
+
+
+def test_fixed_ranking_day_and_request_fingerprint_identify_matching_snapshots(monkeypatch):
+    monkeypatch.setenv("NEWS_LLM_SUPERVISOR_ENABLED", "1")
+    items = [candidate("港口启用救援设施", "first"), candidate("企业公开新退款规则", "second")]
+    seen = []
+
+    def review(*_, **kwargs):
+        seen.append(kwargs["user_prompt"])
+        return {"ranked_ids": [1, 2], "rejected_ids": []}
+
+    monkeypatch.setattr(create_post, "generate_json", review)
+
+    def run(inputs, day):
+        _, meta = create_post._supervise_daily_news_candidates(
+            inputs, cfgs=configs(), prompt_hint="", target_count=2, required_china_count=0,
+            progress_callback=None, ranking_day=day,
+        )
+        return meta["ranking_input_sha256"]
+
+    day = date(2026, 12, 10)
+    assert run(items, day) == run(items, day)
+    assert seen[0] == seen[1] and json.loads(seen[0])["reference_date_beijing"] == day.isoformat()
+    assert run(items, day) != run(items[::-1], day)
+    assert run(items, day) != run(items, date(2026, 12, 11))
+    with pytest.raises(ValueError, match="material snapshot"):
+        create_post.create_daily_news_posts(asset_paths=[], ranking_day=day)
 
 
 @pytest.mark.parametrize("mode", ["balanced", "speed"])
@@ -89,6 +193,16 @@ def test_replenishment_is_reviewed_against_accepted_news_even_for_one_remaining_
             pass
 
     review_requests = []
+
+    class CrossingMidnight(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = datetime(2026, 12, 10, 16, 1 if review_requests else 0, tzinfo=timezone.utc)
+            if not review_requests:
+                current = current.replace(hour=15, minute=59)
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(create_post, "datetime", CrossingMidnight)
 
     def review(*args, **kwargs):
         payload = json.loads(kwargs["user_prompt"])
@@ -138,6 +252,7 @@ def test_replenishment_is_reviewed_against_accepted_news_even_for_one_remaining_
         )
 
     assert review_requests
+    assert {payload["reference_date_beijing"] for payload in review_requests} == {"2026-12-10"}
     assert [post.title for post in posts] == [first.title, fresh.title]
 
 

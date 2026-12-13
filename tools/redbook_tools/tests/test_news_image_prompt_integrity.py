@@ -60,6 +60,24 @@ def test_related_page_text_cannot_replace_accepted_event():
     assert result == ""
 
 
+@pytest.mark.parametrize("lead, expected", [
+    ("国务卿批评总统的此前言论。", False),
+    ("美国国务卿鲁比奥会见乌克兰总统泽连斯基并讨论援助。", True),
+    ("国务卿访问当地并讨论援助，具体会见了谁尚不清楚。", False),
+])
+@pytest.mark.parametrize("composition", ["两人在纯色背景中相对而坐。", "两名官员隔桌相对。", "两名官员分坐会议桌两侧。"])
+def test_two_people_drawn_together_require_source_evidence_of_meeting(lead, expected, composition):
+    scene = lead + lead.rstrip("。") + "的概念示意，" + composition
+    audit = {}
+    corrected = create_post._normalize_daily_news_image_event(
+        scene, picked=SimpleNamespace(title=lead), title=lead,
+        body=f"内容：\n{lead}", prompt_norm="", audit=audit,
+    )
+    assert bool(corrected) == expected
+    if not expected:
+        assert audit["reason"] == "unsupported_co_presence"
+
+
 def test_no_keyword_scene_replacement_for_regulator_or_finance():
     for event in ("监管部门要求平台说明用户数据处理情况。", "运动服企业公布年度营收及亏损情况。"):
         scene = event + event.rstrip("。") + "的概念示意，主体用概括侧影表达立场，背景为纯色色面，所有物面留白。"
@@ -79,7 +97,7 @@ def test_v3_scene_first_positive_template_has_bounded_overhead():
     prompt = auto_image._build_aliyun_image_prompt(
         title=title, body="完整正文仍用于审核，不作为画面分镜。", topics=["财经"], prompt_hint=scene,
     )
-    assert auto_image.NEWS_IMAGE_PROMPT_VERSION == "2026-10-02-single-scene-v6"
+    assert auto_image.NEWS_IMAGE_PROMPT_VERSION == "2026-12-10-single-scene-v10"
     assert prompt.startswith(f"{scene}\n")
     assert prompt.count(scene) == 1
     assert title not in prompt and "完整正文" not in prompt
@@ -87,10 +105,13 @@ def test_v3_scene_first_positive_template_has_bounded_overhead():
     assert "一个地点、同一时刻" in prompt
     assert "角色、地点与状态以已证实事实为准" in prompt
     assert "声明或计划仅表现表达或讨论，不画成已实施结果" in prompt
-    assert "五官简化" in prompt and "衣物及所有物体表面纯色留白" in prompt
+    assert "只有场景点名的公众人物可画可辨识面孔" in prompt and "衣物及所有物体表面纯色留白" in prompt
     assert "无文字或标识" in prompt and "干净平涂色块" in prompt
     assert "仅画场景已列出的必要人物、物件与环境" in prompt
+    assert "场景未指定人物就不画人" in prompt
     assert "未经证实的指控不画成事实" in prompt
+    assert "不画同场对峙" in prompt and "不画禁令符号" in prompt
+    assert "疑似事件只画已确认的回应" in prompt
     assert "未知外貌与环境用概括示意" in prompt
     assert "不分栏、不留文字区域" in prompt
     assert len(prompt) - len(scene) < 320
@@ -240,6 +261,58 @@ def test_repair_passes_full_override_with_clean_event(monkeypatch, tmp_path):
     assert captured["image_policy"] == "ai_required"
 
 
+def test_repair_preserves_an_explicit_no_person_instruction_without_injected_scene():
+    hint = create_post._daily_news_image_repair_hint("不出现人物或机构标志，改在未证实的地点拍摄。")
+    assert "不出现任何人物或肖像" in hint
+    assert "纠正主体角色" not in hint
+    assert "未证实的地点拍摄" not in hint
+    assert "不出现任何人物" in create_post._daily_news_image_repair_hint("移除错误角色及其他可辨认人物")
+    assert "不出现任何人物" not in create_post._daily_news_image_repair_hint("画中主体人物身份错误")
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "ambiguous", "comment", "manual", "text_only", "pending_barrier",
+    "denied_order", "same_scene", "punctuation_only", "overlong",
+])
+def test_repair_alternate_requires_a_distinct_scene_grounded_in_the_current_copy(monkeypatch, tmp_path, case):
+    fact = "美国众议院通过限制议员购买股票的法案，法案仍须参议院审议。"
+    evidence = "多元化基金不受新规限制。"
+    prefix = fact + fact[:-1] + create_post.NEWS_DRAWING_MARKER
+    first = prefix + "并列摆放空白法案文件和议事座席，无字。"
+    alternate = {
+        "pending_barrier": prefix + "一张证券券被挡住，旁边有路障。",
+        "denied_order": prefix + "议员的买入订单被系统拒绝，画面无字。",
+        "same_scene": first,
+        "punctuation_only": first.replace("，无字。", "；无字。"),
+        "overlong": prefix + "摆放国会穹顶符号与证券篮，" * 45,
+    }.get(case, prefix + "国会穹顶与多元化证券篮并列，无字。")
+    body = f"内容：\n{fact}{'' if case == 'comment' else evidence}\n\n评价：\n监督议员交易可减少利益冲突。{evidence}"
+    post = Post(title="美国众议院通过股票限制法案", body=body, topics=["每日新闻"], platform={
+        "news": {"image_event": first, "picked": {"title": "House passes bill"},
+                 "image_alternate": {"scene": alternate, "evidence": evidence}},
+    })
+    if case != "manual":
+        post.platform["image_repair"] = {"phase": "redraw_requested", "first": {"review": {
+            "issues": [{"text_only": "含可辨认文字", "ambiguous": "无法区分是哪项政策"}.get(case, "图像过于通用")],
+        }}}
+    calls = []
+
+    def fake_fetch(**kwargs):
+        calls.append(kwargs)
+        return [tmp_path / "second.png"], [{"provider": "test"}], None
+
+    monkeypatch.setattr(create_post, "_fetch_daily_news_related_images", fake_fetch)
+    monkeypatch.setattr(create_post, "_build_asset_infos", lambda paths: [])
+    monkeypatch.setattr(create_post, "post_dir", lambda _: tmp_path)
+    monkeypatch.setattr(create_post, "save_post", lambda _: None)
+    assert create_post.regenerate_daily_news_post_image(post, "不出现人物或机构标志")
+    assert len(calls) == 1
+    uses_alternate = case in {"valid", "ambiguous"}
+    assert calls[0]["prompt_hint"] == (alternate if uses_alternate else first)
+    assert "不出现任何人物或肖像" in calls[0]["repair_hint"]
+    assert post.body == body
+
+
 @pytest.mark.parametrize("repair", [False, True])
 def test_minimax_receives_complete_prompt_and_only_one_image(monkeypatch, tmp_path, repair):
     post = _post()
@@ -366,6 +439,57 @@ def test_unverified_provenance_and_nonconcept_scenes_are_not_silently_removed():
             title="甲方声明", body="甲方发表声明。", topics=[], prompt_hint=event,
         )
         assert prompt.startswith(event + "\n")
+
+
+@pytest.mark.parametrize("colon", ["：", ":", ""])
+def test_image_providers_draw_objects_without_feeding_the_allegation_back_to_the_model(colon):
+    fact = "前总裁称对方在一份交易文件中冒用其签名。"
+    drawing = "一小叠没有纹理的文件放在纯色色面上，画面只有纸张。"
+    options = dict(title="前总裁称交易文件存在冒用签名", body="内容：\n" + fact,
+                   prompt_hint=fact + fact[:-1] + auto_image.NEWS_DRAWING_MARKER[:-1] + colon + drawing)
+    for prompt in (auto_image._build_aliyun_image_prompt(**options, topics=[]),
+                   auto_image._build_minimax_news_image_prompt(**options)):
+        assert drawing in prompt
+        assert "冒用其签名" not in prompt
+
+
+@pytest.mark.parametrize("drawing,extra,rejection", [
+    ("一名身份未具象化的美国司法部长单独发言。", "", "unspecified_visible_identity"),
+    ("一名身份未具象化的人物背影与空白纸张并列。", "", None),
+    ("枪手带着学生离开校舍。", "", "unsupported_scene_state"),
+    ("枪手带着学生离开校舍。", "警方确认枪手带着学生离开校舍。", None),
+])
+def test_scene_checks_drawn_face_and_departure_separately_from_quoted_facts(drawing, extra, rejection):
+    lead = "尼日利亚警方称科吉州一所中学遭袭，多名学生被绑架。"
+    scene = lead + lead[:-1] + create_post.NEWS_DRAWING_MARKER + drawing
+    audit = {}
+    result = create_post._normalize_daily_news_image_event(
+        scene, picked=SimpleNamespace(title="School kidnapping", content=lead + extra),
+        title="尼日利亚中学多名学生被绑架", body="内容：\n" + lead + extra, prompt_norm="", audit=audit,
+    )
+    if rejection:
+        assert not result and audit["reason"] == rejection
+    else:
+        assert result and audit["accepted"]
+
+
+@pytest.mark.parametrize("drawing,ok", [
+    ("尼日利亚地图轮廓和科吉州的无标记位置点，旁边是中学校舍图标。", False),
+    ("从简化地球的两端各画一部终端，以网络连线相接。", False),
+    ("尼日利亚地图轮廓与校舍图标并列，不标注端点或路线。", True),
+    ("绿白相间的平面色块与空置学生座位并列。", True),
+])
+def test_news_generated_map_cannot_assert_a_pin_or_route(drawing, ok):
+    lead = "尼日利亚警方称科吉州一所中学遭袭，多名学生被绑架。"
+    scene = lead + lead[:-1] + create_post.NEWS_DRAWING_MARKER + drawing
+    audit = {}
+    result = create_post._normalize_daily_news_image_event(
+        scene, picked=SimpleNamespace(title="School kidnapping", content=lead),
+        title="尼日利亚中学多名学生被绑架", body="内容：\n" + lead, prompt_norm="", audit=audit,
+    )
+    assert bool(result) is ok
+    if not ok:
+        assert audit["reason"] == "unverified_map_geometry"
 
 
 @pytest.mark.parametrize("first_score,second_score", [(85, 95), (65, 50), (45, 80)])

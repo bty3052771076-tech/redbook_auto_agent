@@ -3,7 +3,7 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import Field
 import pytest
 
@@ -18,6 +18,92 @@ from test_conversational_agent_framework import ScriptedToolChatModel, pg_agent_
 from test_conversational_agent_store import dialogue_store
 from test_conversational_agent_worker import call
 from test_dialogue_autonomous_delivery import begin, LongTaskModel
+
+
+@pytest.mark.parametrize('mode', ['read', 'revise', 'repeated_bad_references', 'write'])
+def test_invalid_draft_reference_recovers_only_current_batch_local_operations(
+        dialogue_store, pg_agent_checkpointer, tmp_path, mode):
+    store, cid = dialogue_store
+    CapabilityStore(store.knowledge, namespace=store.namespace).ensure_schema()
+    execution = begin(store, cid, '完全托管：生成2条每日新闻，保存到小红书草稿箱。')
+    base = tmp_path / 'data'
+    prior, pending = uuid4().hex, uuid4().hex
+    mixed = pending[:16] + prior[16:]
+    invoked = []
+
+    def make_post(pid):
+        return Post(id=pid, title=f'Fixture {pid}', body='Verified offline event.',
+                    assets=[AssetInfo(path=str(tmp_path / 'fixture.png'))],
+                    platform={'news': {'column': 'daily_news'}})
+
+    def execute(name, args, action):
+        invoked.append((name, args.get('post_id')))
+        if name == 'generate_news':
+            pid = args['material_id']
+            save_post(make_post(pid), base=base)
+            return {'ok': True, 'post_ids': [pid]}
+        post = load_post(args['post_id'], base=base)
+        if name == 'inspect_draft':
+            return {'ok': True, 'post_id': post.id}
+        if name == 'revise_draft':
+            assert args['expected_revision'] == content_revision_fingerprint(post)
+            post.body = args['body']
+            save_post(post, base=base)
+            return {'ok': True, 'post_id': post.id, 'revision_fingerprint': content_revision_fingerprint(post)}
+        assert name == 'save_draft'
+        revision = content_revision_fingerprint(post)
+        post.status = PostStatus.saved_draft
+        post.platform['xhs_draft'] = {'revision_fingerprint': revision}
+        save_post(post, base=base)
+        return {'ok': True, 'post_ids': [post.id], 'revision_fingerprint': revision,
+                'platform_receipt_confirmed': True}
+
+    bad_tool = {'write': 'save_draft', 'revise': 'revise_draft'}.get(mode, 'inspect_draft')
+    bad_args = {'post_id': mixed}
+    if mode == 'revise':
+        bad_args.update(expected_revision='0' * 64, body='Revised offline event.')
+    responses = [call('generate_news', {'column': 'daily_news', 'material_id': prior}, 'make-prior'),
+                 call('save_draft', {'post_id': prior}, 'save-prior'),
+                 call('generate_news', {'column': 'daily_news', 'material_id': pending}, 'make-pending'),
+                 call(bad_tool, bad_args, 'bad-reference')]
+
+    if mode in {'read', 'revise'}:
+        responses.append(call('inspect_draft', {'post_id': pending}, 'correct-reference'))
+        if mode == 'revise':
+            responses.append(call('revise_draft', {
+                'post_id': pending, 'expected_revision': content_revision_fingerprint(make_post(pending)),
+                'body': 'Revised offline event.',
+            }, 'correct-revision'))
+        responses += [call('save_draft', {'post_id': pending}, 'save-pending'), AIMessage(content='Complete.')]
+    elif mode == 'repeated_bad_references':
+        responses += [call(('inspect_draft', 'review_draft', 'create_image')[i % 3],
+                           {'post_id': uuid4().hex}, f'bad-reference-{i}') for i in range(5)]
+    model = LongTaskModel(responses=responses)
+    _, saver = pg_agent_checkpointer
+    with saver() as (checkpoint, _):
+        result = run_agent(store, cid, execution, model, checkpoint,
+                           env={'REDBOOK_RUNTIME_ROOT': str(tmp_path)}, executor=execute)
+
+    assert not any(pid == mixed for _, pid in invoked)
+    assert not any(a['arguments'].get('post_id') == mixed for a in store.actions(cid))
+    saved = [pid for name, pid in invoked if name == 'save_draft']
+    if mode == 'write':
+        assert result['state'] == 'waiting_input' and saved == [prior]
+        assert not any(e['payload'].get('reason_code') == 'DRAFT_REFERENCE_INVALID' for e in result['events'])
+        return
+    hint = next(json.loads(m.content) for req in model.requests for m in req
+                if isinstance(m, ToolMessage) and m.tool_call_id == 'bad-reference')
+    assert hint['error_code'] == 'DRAFT_REFERENCE_INVALID'
+    assert hint['side_effect_state'] == 'not_started'
+    assert hint['pending_drafts'] == [{'post_id': pending, 'slot_id': 'daily_news:02', 'title': f'Fixture {pending}'}]
+    if mode in {'read', 'revise'}:
+        assert ('inspect_draft', pending) in invoked
+        expected_revisions = [pending] if mode == 'revise' else []
+        assert [pid for name, pid in invoked if name == 'revise_draft'] == expected_revisions
+        assert result['goal']['state'] == 'completed' and not result['requests'] and saved == [prior, pending]
+    else:
+        assert result['state'] == 'waiting_input' and saved == [prior]
+        assert not any(name == 'inspect_draft' for name, _ in invoked)
 
 
 @pytest.mark.parametrize('gate', ['review_draft', 'save_draft'])

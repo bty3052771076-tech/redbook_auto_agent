@@ -6,10 +6,11 @@ import unicodedata
 
 from src.ai_digest.generate import ai_digest_is_unqualified_fallback
 from src.news.daily_news import NewsItem, _cjk_story_event_signature, _same_cjk_story_event
-from src.news.history import normalize_news_url_key
+from src.news.history import normalize_news_url_key, same_numeric_headline_claim
 from src.publish.draft_delivery import has_current_draft_receipt, content_revision_fingerprint
 from src.storage.files import load_post
 from src.storage.models import PostStatus
+from src.workflow.content_evidence import news_source_beijing_date
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -98,6 +99,10 @@ def same_news_story_items(item_a: NewsItem, item_b: NewsItem) -> bool:
     url_b = normalize_news_url_key(item_b.url)
     if url_a and url_b and url_a == url_b:
         return True
+    if same_numeric_headline_claim(item_a.title, item_b.title):
+        day = news_source_beijing_date(item_a.seendate)
+        if day is not None and day == news_source_beijing_date(item_b.seendate):
+            return True
     sig_a = _cjk_story_event_signature(item_a)
     sig_b = _cjk_story_event_signature(item_b)
     if _same_cjk_story_event(sig_a, sig_b):
@@ -112,6 +117,16 @@ def same_news_story_items(item_a: NewsItem, item_b: NewsItem) -> bool:
         overlap = len(tokens_a & tokens_b) / max(1, min(len(tokens_a), len(tokens_b)))
         if overlap >= 0.75:
             return True
+        # Different outlets can lead with different people in the same incident.
+        def subjects(tokens):
+            return {word.removesuffix("s") for word in tokens if len(word) >= 5 and word.isascii() and word.isalpha()}
+
+        if len(subjects(tokens_a) & subjects(tokens_b)) >= 2:
+            a, b = (news_source_beijing_date(item.seendate) for item in (item_a, item_b))
+            if a and b and abs((a - b).days) <= 1:
+                names = [set(re.findall(r"\b[A-Z][a-z]{2,} [A-Z][a-z]{2,}\b", (item.content or "")[:6000]))
+                         for item in (item_a, item_b)]
+                return len(names[0] & names[1]) >= 4
     return False
 
 

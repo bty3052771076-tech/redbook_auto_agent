@@ -13,6 +13,7 @@ from PIL import Image, ImageStat, UnidentifiedImageError
 
 from src.ai_digest.models import AIUpdateItem
 from src.ai_digest.rank import ai_update_history_key, ai_update_quality_issues
+from src.news.history import same_numeric_headline_claim
 from src.storage.models import Post, PostStatus
 from src.workflow.content_evidence import news_source_beijing_date, text_integrity_issues
 
@@ -386,6 +387,11 @@ def _same_event(left: Post, right: Post) -> bool:
         return True
     if _looks_like_recurring_source_title(left, right):
         return False
+    if same_numeric_headline_claim(str(_picked_metadata(left).get("title") or ""),
+                                  str(_picked_metadata(right).get("title") or "")):
+        day = _source_date(left)
+        if day is not None and day == _source_date(right):
+            return True
     a = _normalized_event_text(left)
     b = _normalized_event_text(right)
     if not a or not b:
@@ -434,6 +440,14 @@ def _post_issues(post: Post) -> list[QualityIssue]:
         )
     news = _news_metadata(post)
     if news:
+        if "length_review" in news:
+            from src.workflow.create_post import _daily_news_body_quality_fields, _daily_news_comment_issue
+            fields = _daily_news_body_quality_fields(post.body)
+            issue = _daily_news_comment_issue(fields.get("评价", ""), fields.get("内容", ""))
+            if issue:
+                message = ("评价把利润扩大为全部收入，请按正文核对捐款口径。" if issue == "comment_overclaim" else
+                           "每日新闻评价须指出本事件的具体影响或责任，不能留空或以等待后续代替判断。")
+                issues.append(QualityIssue(issue, message, post.id))
         image_policy = str(news.get("image_policy") or "").strip().lower()
         if image_policy == "ai_required":
             image_meta = (post.platform or {}).get("images")

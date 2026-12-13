@@ -37,6 +37,18 @@ tmp_*
 **/.tmp*/
 *.trace
 *.env
+*.env.*
+.envrc
+*.envrc
+*.env.local
+*.local.env
+*.api_key
+*.api-key
+*.apikey
+*.jks
+*.keystore
+*.ppk
+*.p8
 *.pem
 *.p12
 *.pfx
@@ -48,6 +60,14 @@ tmp_*
 **/credentials/
 **/cookies*
 **/storage-state*
+**/storage_state*
+**/storageState*
+**/user-data-dir/
+**/user_data_dir/
+**/playwright/.auth/
+**/.cc-switch/
+**/browser-data/
+**/chrome-user-data/
 **/browser-profile/
 **/chrome-profile/
 .git-credentials
@@ -55,7 +75,10 @@ tmp_*
 .pypirc
 .npmrc
 .pgpass
+*.pgpass
 pgpass.conf
+pg_service.conf
+.pg_service.conf
 .auth/
 .opencodex/
 .codex/
@@ -75,6 +98,16 @@ account_pool*.json
 *.secrets.json
 *.quota.json
 *.snapshot.json
+*credentials*.yaml
+*credentials*.yml
+*credentials*.toml
+*secrets*.yaml
+*secrets*.yml
+*.secret.json
+*.local.ini
+*.local.conf
+*.local.ps1
+*.local.cmd
 config.local.*
 settings.local.*
 *.local.json
@@ -93,6 +126,15 @@ settings.local.*
 *.dump
 *.backup
 *.sqlite*
+*.db
+*.db-shm
+*.db-wal
+*.bak
+*.dmp
+*.har
+*.zip
+*.7z
+*.tar.gz
 Thumbs.db
 .DS_Store
 
@@ -103,6 +145,20 @@ Thumbs.db
 /tools/opencodex/
 /tools/postgresql/
 /tools/*.local.json
+
+# Local runtime copies, model bindings, browser state and private run evidence.
+/redbook_runtime/
+/runtime/
+/backups/
+/tmp/
+**/pgdata/
+**/postgresql-local/
+**/model_platforms/registry.json
+**/model_platforms/usage.json
+**/ccswitch-image-state/
+**/playwright-report/
+**/test-results/
+/docs/audits/*-daily-agent-live-run.md
 
 # Publish only the reviewed screenshots used by README.
 !docs/images/readme-chat.png

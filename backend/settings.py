@@ -16,6 +16,10 @@ def configure_runtime() -> Path:
     os.environ.setdefault("KNOWLEDGE_EMBEDDING_CACHE", str(root / "data/models/fastembed"))
     os.environ["ALLOW_PAID_LLM_FALLBACK"] = "0"
     tools = Path(__file__).resolve().parents[1] / "tools"
+    registry = root / "config/news_sources.json"
+    if not registry.is_file():
+        registry = tools / "redbook_tools/config/news_sources.json"
+    os.environ.setdefault("NEWS_SOURCE_REGISTRY", str(registry))
     os.environ.setdefault("WORLDMONITOR_DIR", str(tools / "worldmonitor"))
     os.environ.setdefault("RSSHUB_DIR", str(tools / "RSSHub"))
     os.environ.setdefault("GLOBAL_MAP_BASEMAP_PATH", str(tools / "worldmonitor/public/data/countries.geojson"))

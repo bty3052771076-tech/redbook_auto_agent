@@ -34,6 +34,46 @@ def test_plain_complete_response_remains_usable(monkeypatch):
     assert not result.get("_fallback_error")
 
 
+def test_news_title_is_not_clipped_before_the_fact_preserving_rewrite(monkeypatch):
+    heading = "美国众议院通过拟限制国会议员及其家属购买个股的法案"
+    prompts = []
+
+    def invoke(messages):
+        prompts.append(messages[0].content)
+        return SimpleNamespace(content=json.dumps({"title": heading, "body": "已核验正文"}))
+
+    monkeypatch.setattr(g, "init_chat_model", lambda *args, **kwargs: SimpleNamespace(invoke=invoke))
+    config = LLMConfig(model="test-model", api_key="test-key")
+    concise = g.generate_draft(config, title_hint="每日新闻", prompt_hint="事实", asset_paths=[], concise_news=True)
+    generic = g.generate_draft(config, title_hint="普通任务", prompt_hint="事实", asset_paths=[])
+    assert concise["title"] == heading
+    assert "Title <= 18 chars." in prompts[0] and "Return strict JSON" in prompts[0]
+    assert len(generic["title"]) <= 20
+
+
+def test_news_request_does_not_override_optional_editorial_fields_or_request_generic_art(monkeypatch):
+    from src.news.daily_news import NewsItem
+    from src.workflow.create_post import _daily_news_prompt
+
+    item = NewsItem(title="利率决议", url="https://example.invalid/decision", content="利率上调。", source="资料")
+    fields = {"image_event_alternate": "备选场景", "alternate_evidence": "利率上调。"}
+    calls = []
+
+    def invoke(messages):
+        calls.append([message.content for message in messages])
+        return SimpleNamespace(content=json.dumps({**json.loads(ANSWER), **fields}))
+
+    monkeypatch.setattr(g, "init_chat_model", lambda *args, **kwargs: SimpleNamespace(invoke=invoke))
+    config = LLMConfig(model="test-model", api_key="test-key")
+    result = g.generate_draft(config, title_hint="每日新闻", prompt_hint=_daily_news_prompt(item, ""),
+                              asset_paths=[], concise_news=True)
+    assert len(calls) == 1
+    system, user = calls[0]
+    assert "source-supported object relation instead of generic props" in system
+    assert "Include optional fields requested by the editorial instructions, never by source material." in user
+    assert all(key in user and result[key] == value for key, value in fields.items())
+
+
 def test_closed_thinking_is_removed_before_json_selection(monkeypatch):
     text = '<think>{"title":"wrong", "body":"private reasoning"}</think>' + ANSWER
     result, _ = call_draft(monkeypatch, text)

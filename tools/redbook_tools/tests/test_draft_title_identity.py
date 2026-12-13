@@ -1,18 +1,36 @@
 from types import SimpleNamespace
 from html import escape
+from datetime import datetime
 
 import pytest
 
 from src.publish import playwright_steps as steps
 from src.publish.delivery_state import DeliveryStateStore
 from src.publish.draft_recovery import reconcile_uncertain_draft
-from src.storage.models import Post
+from src.storage.models import ISO_FORMAT, Post
 
 
 EXPECTED = "工业巨头工博会谈工业级AI落地门槛"
 UNRELATED = ["津巴布韦作家否认用AI撰写获奖短篇", "每日AI|OpenAI发布",
              "AI鸡蛋|Codex重置到账提醒", "每日AI|企业应用与智能体研究",
              "每日AI|改进离散扩散语言模型的监督微调"]
+
+
+def test_save_attempt_retains_milestone_times_even_if_browser_never_starts(monkeypatch, tmp_path):
+    def unavailable():
+        raise RuntimeError("offline browser fixture")
+
+    saved = []
+    monkeypatch.setattr(steps, "_resolve_profile_config", lambda: (tmp_path, None, []))
+    monkeypatch.setattr(steps, "sync_playwright", unavailable)
+    monkeypatch.setattr(steps, "save_execution", saved.append)
+    result = steps._run_save_draft_sync_unlocked(Post(title="Test"), headless=True)
+    assert saved == [result] and result.result == "failed"
+    launch, = result.steps
+    assert launch.name == "launch"
+    start, milestone, end = (datetime.strptime(value, ISO_FORMAT)
+                             for value in (result.started_at, launch.started_at, result.ended_at))
+    assert start <= milestone <= end
 
 
 @pytest.mark.parametrize("actual", UNRELATED)

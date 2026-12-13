@@ -36,6 +36,13 @@ class PlatformStore:
         self.namespace = namespace
         self.secrets = CredentialStore(self.directory / 'secrets', env)
 
+    def _request_limit_exempt(self, connection, model):
+        return (self.namespace == 'agent' and model['connection_id'] == connection['connection_id']
+                and model['upstream_model_id'] == 'gpt-6-luna'
+                and connection['adapter'] == 'ccswitch_responses' and connection['billing'] == 'subscription'
+                and connection['network'] == 'local' and connection['auth_mode'] == 'none'
+                and not connection.get('credential_ref'))
+
     def state(self):
         path = self.directory / 'registry.json'
         if not path.exists():
@@ -263,9 +270,8 @@ class PlatformStore:
             raise PlatformError('CAPABILITY_UNSUPPORTED', '此连接不支持该操作，请使用已有生图供应商')
         self.verify_credential(connection)
         evidence = model['capabilities'].get(purpose)
-        if require_verified and (not evidence or evidence['credential_revision'] != connection['credential_revision'] or
-                                 evidence['tested_at'] < time.time() - 86400):
-            raise PlatformError('CAPABILITY_UNVERIFIED', '请在模型目录中测试对应能力，验证有效期24小时（不要求同步额度）')
+        if require_verified and (not evidence or evidence['credential_revision'] != connection['credential_revision']):
+            raise PlatformError('CAPABILITY_UNVERIFIED', '模型能力未验证或配置已变化，请在模型目录中测试对应能力（不要求同步额度）')
         self._billing(connection, role)
         return {'schema_version': 2, 'namespace': self.namespace, 'role': role, 'purpose': purpose,
                 'model_ref': model['model_ref'], 'model_revision': model['revision'], 'upstream_model_id': model['upstream_model_id'],
@@ -327,6 +333,9 @@ class PlatformStore:
             raise PlatformError('AUTHORIZATION_CHANGED', '费用授权已变化，请重新确认任务')
         if snapshot.get('authorization') != connection.get('authorization'):
             raise PlatformError('SNAPSHOT_INVALID', '运行快照的费用授权与登记记录不匹配')
+        # The subscription transport still verifies the live official route before sending.
+        if self._request_limit_exempt(connection, model):
+            return
         auth = snapshot['authorization']
         path = self.directory / 'usage.json'
         with file_lock(self.directory / 'usage.lock'):
@@ -416,5 +425,6 @@ class PlatformStore:
                 except PlatformError as exc:
                     reasons[role] = str(exc)
             rows.append(dict(model, context_window=model.get('context_window'),
-                             connection_name=conn['name'], billing=conn['billing'], eligible=reasons))
+                             connection_name=conn['name'], billing=conn['billing'], eligible=reasons,
+                             request_limit_exempt=self._request_limit_exempt(conn, model)))
         return {'revision': state['revision'], 'connections': state['connections'], 'models': rows, 'roles': state['roles'], 'namespace': self.namespace}

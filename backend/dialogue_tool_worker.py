@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from threading import RLock
 from uuid import UUID, uuid4
 
@@ -257,9 +258,28 @@ def _now(context):
     return value.replace(tzinfo=value.tzinfo or timezone(timedelta(hours=8)))
 
 
+def _prefetch_managed_articles(picks, progress, remaining):
+    from src.workflow.create_post import (_daily_news_context_is_incomplete, _daily_news_source_is_multi_story,
+                                          _prefetch_daily_news_context, _source_lookup_enabled)
+    if not _source_lookup_enabled():
+        return {}
+    # Speculative requests never follow redirects or use arbitrary feed links.
+    origins = ('https://www.bbc.co.uk/', 'https://www.bbc.com/', 'https://www.theguardian.com/',
+               'https://www.cbc.ca/', 'https://www.npr.org/', 'https://www.france24.com/', 'https://www.dw.com/')
+    direct = [p for p in picks if p.url.startswith(origins) and
+              (p.provider == 'bbc_rss' or (p.provider or '').startswith('wm_'))]
+    # Only speculate on the open slots and a small reserve. Other links stay selectable.
+    articles = _prefetch_daily_news_context(direct[:remaining + min(remaining, 4)],
+                                            progress_callback=progress, verify_direct=True)
+    return {item.url: (item, meta, focus) for item, meta, focus, _ in articles.values()
+            if meta['source_lookup'].get('ok') and meta['source_lookup']['chars'] >= 600
+            and not _daily_news_context_is_incomplete(item) and not _daily_news_source_is_multi_story(item)}
+
+
 def _news_search(arguments, context, env):
-    from src.news.daily_news import fetch_daily_news_candidates, filter_recent_news_items, _relevance_score
+    from src.news.daily_news import fetch_daily_news_candidates, filter_recent_news_items, _limit_single_domain, _relevance_score
     from src.news.history import collect_used_news_url_keys, filter_used_news_items
+    from src.sources.registry import DEFAULT_REGISTRY_PATH
     limit, days = arguments.get("limit", 10), arguments.get("days", 1)
     query = arguments['query'].strip()
     score = lambda item: _relevance_score(replace(item, source='', domain=''), query)
@@ -267,32 +287,74 @@ def _news_search(arguments, context, env):
         recent, _ = filter_recent_news_items(candidates, max_age_days=days, now=_now(context))
         return sum(score(item) > 0 for item in recent)
     # Category feeds ignore query terms; a full raw pool is not a topic match.
+    registry = Path(os.getenv("NEWS_SOURCE_REGISTRY") or DEFAULT_REGISTRY_PATH)
     items, metadata = fetch_daily_news_candidates(query, max_records=60,
-        search_days=days, expand_query_variants=False, exhaustive_sources=False,
+        search_days=days, expand_query_variants=False, exhaustive_sources=limit >= 10,
+        _unified_sources=True if limit >= 10 and not os.getenv("UNIFIED_NEWS_SOURCES") and registry.is_file() else None,
         persist_source_health=False, minimum_qualified_records=1 if query else None,
         qualified_count_callback=qualified_count if query else None,
         progress_callback=lambda stage, status, detail: _progress(env, stage=stage, status=status, detail=detail))
     items, freshness = filter_recent_news_items(items, max_age_days=days, now=_now(context))
     items, duplicates = filter_used_news_items(items, collect_used_news_url_keys())
-    items.sort(key=score, reverse=True)
+    items.sort(key=lambda item: (score(item), not item.url.lower().startswith(
+        ("https://news.google.com/", "http://news.google.com/"))), reverse=True)
     matched = sum(score(item) > 0 for item in items)
+    picks = _limit_single_domain(items[:matched] if matched else items, count=limit)
+    if matched:
+        picks.extend(items[matched:matched + limit - len(picks)])
+    articles = {}
+    remaining = context.get('news_remaining', limit)
+    if context.get('managed_news') and context.get('execution_id') and limit >= 10 and remaining:
+        from backend.dialogue_batch import same_news_story_items
+        articles = _prefetch_managed_articles(picks, lambda stage, status, detail:
+            _progress(env, stage=stage, status=status, detail=detail), remaining)
+        # Keep explicit topic hits before alternatives, including non-registry sources.
+        picks.sort(key=lambda p: (score(p) > 0, p.url in articles), reverse=True)
+        kept = []
+        for candidate in picks:
+            if candidate.url in articles and any(
+                same_news_story_items(articles[candidate.url][0], articles[other.url][0])
+                for other in kept if other.url in articles
+            ):
+                continue
+            kept.append(candidate)
+        picks = kept
     materials = _private_directory(context["session_directory"]) / "materials"
     materials.mkdir(parents=True, exist_ok=True)
     rows = []
-    for item in items[:limit]:
+    for item in picks:
         if not item.url.startswith(("https://", "http://")) or not (item.source or item.domain):
             continue
         identity = uuid4().hex
+        evidence = {}
+        if item.url in articles:
+            original, lookup, focus = articles[item.url]
+            evidence = {'execution_id': context['execution_id'], 'fetched_at': time.time(),
+                        'original': asdict(original), 'lookup': lookup, 'focus': focus}
         atomic_json(materials / (identity + ".json"), {
             "conversation_id": context["conversation_id"], "namespace": context["namespace"],
-            "material_id": identity, "days": days, "item": asdict(item)})
+            "material_id": identity, "days": days, "item": asdict(item), **evidence})
         rows.append({"material_id": identity, "title": item.title, "date": item.seendate,
                      "source": item.source or item.domain, "url": item.url,
                      "relevance_score": score(item), "description_excerpt": str(item.description or '')[:240],
-                     "has_content": bool(item.content)})
+                     "has_content": bool(item.content or evidence),
+                     "original_chars": lookup['source_lookup']['chars'] if evidence else 0})
     return {"materials": rows, "count": len(rows), "freshness": freshness,
-            "duplicates": duplicates, "collection": metadata, "gap": not bool(rows),
+            "duplicates": duplicates, "collection": {k: v for k, v in metadata.items() if k != "source_snapshot"}, "gap": not bool(rows),
             "query_match_count": matched, "query_gap": bool(query) and matched == 0}
+
+
+def _article_chars(saved, item, context):
+    if (not context.get('execution_id') or saved.get('execution_id') != context['execution_id']
+            or saved.get('namespace') != context['namespace'] or saved.get('conversation_id') != context['conversation_id']):
+        return 0
+    article = saved.get('original') or {}
+    lookup = (saved.get('lookup') or {}).get('source_lookup') or {}
+    if (lookup.get('ok') is True and isinstance(saved.get('fetched_at'), (int, float))
+            and 0 <= time.time() - saved['fetched_at'] < 1800 and article.get('content')
+            and all(article.get(key) == getattr(item, key) for key in ('url', 'source', 'seendate'))):
+        return lookup.get('chars', 0)
+    return 0
 
 
 def _list_materials(arguments, context):
@@ -337,9 +399,11 @@ def _list_materials(arguments, context):
                 skipped += 1
                 continue
             seen.add(key)
+            original_chars = _article_chars(saved, item, context)
             rows.append({'material_id': path.stem, 'title': item.title, 'date': item.seendate,
                 'source': item.source or item.domain, 'url': item.url,
-                'description_excerpt': str(item.description or '')[:240], 'has_content': bool(item.content),
+                'description_excerpt': str(item.description or '')[:240], 'has_content': bool(item.content or original_chars),
+                'original_chars': original_chars,
                 'relevance_score': _relevance_score(item, arguments.get('query', ''))})
         except (OSError, ValueError, TypeError, KeyError):
             skipped += 1
@@ -352,11 +416,13 @@ def _list_materials(arguments, context):
 
 
 def _generate_news(arguments, context, env):
+    from itertools import chain
     from backend.dialogue_batch import same_news_story_items
     from src.news.daily_news import NewsItem, filter_recent_news_items
     from src.news.history import collect_used_news_url_keys, filter_used_news_items, normalize_news_url_key
     from src.config import load_llm_configs
-    from src.storage.files import iter_posts, save_revision
+    from src.storage.delivery_history import delivered_post_history
+    from src.storage.files import load_post, save_revision
     from src.storage.models import Revision, RevisionSource
     from src.workflow.create_post import _prepare_daily_news_candidate, _supervise_daily_news_candidates
     from src.workflow.model_queues import ModelWorkQueues, infer_llm_provider
@@ -372,11 +438,23 @@ def _generate_news(arguments, context, env):
     fresh, _ = filter_used_news_items(fresh, collect_used_news_url_keys())
     if not fresh:
         raise CapabilityError("MATERIAL_STALE_OR_USED", "The selected material is stale, undated or already used")
+    prepared = None
+    if (context.get('managed_news') and arguments['column'] == 'daily_news'
+            and material.get('material_id') == arguments['material_id'] and _article_chars(material, item, context)):
+        item = NewsItem(**material['original'])
+        prepared = (item, material['lookup'], material['focus'], None)
     item_url_key = normalize_news_url_key(item.url)
     active_ids = set(context.get("delivery_post_ids") if "delivery_post_ids" in context else context.get("owned_post_ids", []))
-    for previous in iter_posts():
-        if not (previous.uploaded or previous.id in active_ids):
-            continue
+    history = delivered_post_history()
+
+    def active_posts():
+        for identity in sorted(active_ids - {post.id for post in history if post.uploaded}):
+            try:
+                yield load_post(identity)
+            except (OSError, ValueError):
+                continue
+
+    for previous in chain((post for post in history if post.uploaded), active_posts()):
         news_meta = previous.platform.get("news") or {}
         if not isinstance(news_meta, dict):
             continue
@@ -404,13 +482,17 @@ def _generate_news(arguments, context, env):
         raise CapabilityError("MATERIAL_REJECTED", "The selected material failed column evidence checks")
     # Use the one-candidate helper, not the batch coordinator or manual-mode bypasses.
     with ModelWorkQueues(llm_workers=1, image_workers=1, llm_provider=infer_llm_provider(configs)) as queues:
+        if context.get("managed_news") and arguments["column"] == "daily_news":
+            from src.workflow.news_execution import build_stage_runtime
+            build_stage_runtime(configs, job_key="daily_news", options=arguments).bind_queues(queues)
         result = _prepare_daily_news_candidate(candidate_index=1, picked=selected[0], cfgs=configs,
             asset_paths=[], copy_assets=True, auto_image_enabled=False,
             prompt_norm=arguments.get("instructions", ""), viewpoint_norm="",
             target_count=1, single_material_mode=False,
             base_meta={"material_id": arguments["material_id"], "search_days": material["days"],
                        "selection_pool": {"llm_supervisor": selection}},
-            progress_callback=progress, model_queues=queues, post_quality_callback=None, column=arguments["column"])
+            progress_callback=progress, model_queues=queues, post_quality_callback=None, column=arguments["column"],
+            prepared=prepared)
     if result.status != "success" or result.post is None:
         raise CapabilityError("MATERIAL_GENERATION_FAILED", result.error or result.reason or "Selected material did not produce a draft")
     save_revision(Revision(post_id=result.post.id, source=RevisionSource.llm, content=result.draft))
@@ -488,7 +570,7 @@ def _retain(posts, context, column):
 
 
 def _review(post, context):
-    from src.storage.files import iter_posts
+    from src.storage.delivery_history import delivered_post_history
     from src.validation.rules import validate_post
     from src.workflow.quality_gate import validate_post_batch
     from src.global_map.review import stored_global_map_review_issues
@@ -500,7 +582,7 @@ def _review(post, context):
         image_meta = [post.platform.get("image")]
     missing_provenance = not post.assets and not any(
         isinstance(item, dict) and item.get("provider") for item in image_meta)
-    issues = validate_post_batch([post], expected_count=1, historical_posts=iter_posts()).issues
+    issues = validate_post_batch([post], expected_count=1, historical_posts=delivered_post_history()).issues
     for issue in issues:
         errors.append(issue.message)
         if issue.code == "ai_image_required" and missing_provenance:

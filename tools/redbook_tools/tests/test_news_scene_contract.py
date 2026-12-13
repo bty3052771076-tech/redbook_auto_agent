@@ -46,6 +46,30 @@ def test_body_supported_scene_survives_different_headline_focus():
     assert normalize(scene, title="航班事件调查仍在进行", facts=facts) == scene
 
 
+@pytest.mark.parametrize("extra,unsafe", [
+    ("", True),
+    ("报告未证实养殖人员是否将抗生素倒入池水。", True),
+    ("报告确认养殖人员将抗生素加入池水。", False),
+])
+def test_aggregate_medication_does_not_establish_water_dosing(extra, unsafe):
+    lead = "英国鲑鱼养殖场截至2025年的一年内增加了52%的抗生素使用量。"
+    title = "英国鲑鱼场抗生素用量上升"
+    original = lead + lead[:-1] + create_post.NEWS_DRAWING_MARKER + "海水网箱内有鲑鱼，网箱外一只无标识的兽药瓶靠近水面。"
+    audit = {}
+    normalized = normalize(original, title=title, facts=lead + extra, audit=audit)
+    if not unsafe:
+        assert normalized == original
+        return
+    assert not normalized and audit['reason'] == 'unsupported_medication_delivery'
+    draft = {'title': title, 'body': f'内容：\n{lead}{extra}\n\n评价：\n用量需要按年度口径比较。', 'image_event': original}
+    source = SimpleNamespace(title=title)
+    corrected = create_post._repair_daily_news_scene_from_facts(draft, picked=source, prompt_norm='', audit=audit)
+    assert corrected and corrected['title'] == title and corrected['body'] == draft['body']
+    assert '海水网箱内有鲑鱼' in corrected['image_event'] and '兽药瓶靠近水面' not in corrected['image_event']
+    assert audit['accepted'] and audit['repair_strategy'] == 'remove_unverified_dosing_cue'
+    assert normalize(corrected['image_event'], title=title, facts=lead + extra) == corrected['image_event']
+
+
 @pytest.mark.parametrize("scene", [
     "气候行动者在海边举牌讨论气候政策。",
     "英国央行行长公开回应市场风险，背景留白。",

@@ -49,6 +49,7 @@ class ReviewIssue:
     field: str = ""
     repairable: bool = False
     verdict: str = "unresolved"
+    clause: str = ""
 
 
 @dataclass(frozen=True)

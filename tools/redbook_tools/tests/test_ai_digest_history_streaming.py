@@ -35,7 +35,6 @@ def test_history_scan_retains_keys_not_whole_post_payloads(monkeypatch):
             yield post
 
     monkeypatch.setattr(create_post, "iter_posts", archived_posts, raising=False)
-    monkeypatch.setattr(create_post, "list_posts", lambda: list(archived_posts()))
     assert create_post._uploaded_ai_digest_history_keys() == {ai_update_history_key(item)}
     assert peak <= 2
     assert payload_peak <= 2
