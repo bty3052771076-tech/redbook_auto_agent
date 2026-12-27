@@ -19,6 +19,7 @@ if AGENT_TESTS.is_file():
     pytest_configure = agent_tests.pytest_configure
     pytest_sessionstart = agent_tests.pytest_sessionstart
     pytest_sessionfinish = agent_tests.pytest_sessionfinish
+    _isolate_memory_policy = agent_tests._isolate_memory_policy
 
 
 @pytest.fixture(autouse=True)

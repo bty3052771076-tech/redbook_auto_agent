@@ -51,6 +51,8 @@ def pytest_sessionstart(session):
         isolated[role + "_password"] = credentials["admin_password"]
     path.write_text(json.dumps(isolated), encoding="utf-8")
     os.environ["REDBOOK_RUNTIME_ROOT"] = str(root)
+    # The resource coordinator otherwise prefers the shared production directory.
+    os.environ["REDBOOK_RESOURCE_ROOT"] = str(root)
     os.environ["KNOWLEDGE_DB_CREDENTIALS"] = str(path)
     os.environ.setdefault("KNOWLEDGE_EMBEDDING_CACHE", str(runtime / "data/models/fastembed"))
     (root / ".env.gui").write_text("MINIMAX_TOKEN_PLAN_API_KEY=offline-test-no-provider-call\n", encoding="utf-8")

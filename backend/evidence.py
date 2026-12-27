@@ -44,4 +44,13 @@ def source_evidence(platform: dict) -> list[dict[str, str]]:
                 "published_at": str(item.get("published_at") or ""),
                 "url": url,
             })
+    edition = platform.get("edition_v2")
+    if isinstance(edition, dict):
+        for section in ("stories", "brands", "offers", "releases", "papers"):
+            for item in edition.get(section) or []:
+                if not isinstance(item, dict) or not (url := _public_url(item.get("url"))):
+                    continue
+                rows.append({"title": str(item.get("original") or item.get("title") or item.get("name") or item.get("benefit") or section),
+                             "source": str(item.get("source") or item.get("vendor") or item.get("provider") or urlsplit(url).hostname),
+                             "published_at": str(item.get("date") or item.get("published_at") or ""), "url": url})
     return rows

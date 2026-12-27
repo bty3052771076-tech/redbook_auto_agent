@@ -25,6 +25,22 @@ def _project(post: Post) -> dict | None:
         metadata = post.platform.get(key)
         if isinstance(metadata, dict):
             platform[key] = {field: metadata.get(field) for field in fields} if metadata else {}
+    edition = post.platform.get("edition_v2")
+    if isinstance(edition, dict) and edition.get("column") == "daily_news_v2":
+        stories = edition.get("stories")
+        if isinstance(stories, list):
+            platform["edition_v2"] = {"column": "daily_news_v2", "stories": [
+                {k: story[k] for k in ("url", "title", "original", "detail") if k in story}
+                for story in stories if isinstance(story, dict)
+            ]}
+    elif isinstance(edition, dict) and edition.get("column") == "ai_digest_v2":
+        platform["edition_v2"] = {
+            "column": "ai_digest_v2",
+            "releases": [{"name": r["name"]} for r in edition.get("releases") or []
+                         if isinstance(r, dict) and r.get("name")],
+            "papers": [{"id": p["id"]} for p in edition.get("papers") or []
+                       if isinstance(p, dict) and p.get("id")],
+        }
     news = post.platform.get("news")
     if isinstance(news, dict):
         platform["news"] = {key: news[key] for key in ("source_url", "material_id") if key in news}
@@ -40,20 +56,22 @@ def _project(post: Post) -> dict | None:
     }
 
 
-def delivered_post_history(base: Path = DATA_ROOT) -> list[Post]:
+def delivered_post_history(base: Path = DATA_ROOT, *, file_versions: dict | None = None) -> list[Post]:
     """Read current delivered records; cache derived fields, never approval decisions."""
     from src.workflow.resources import read_state, write_state
 
     root = base / "posts"
     if not root.is_dir():
         return []
-    cache_file = base / "cache" / "delivery-history-v2.json"
+    cache_file = base / "cache" / "delivery-history-v4.json"
     old = read_state(cache_file)
     entries, result = {}, []
     for name in os.listdir(root):
         path = root / name / "post.json"
         try:
-            version = _version(path)
+            # Recent files carry a fifth (content hash) field from the URL scan.
+            # They must bypass the four-field projection cache until stable.
+            version = (file_versions or {}).get(path) or _version(path)
         except OSError:
             continue
         entry = old.get(name)

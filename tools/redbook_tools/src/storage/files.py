@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Iterable, Optional
+from uuid import uuid4
 
 from .models import Execution, Post, PublishedMetric, Revision, RunRecord
 
@@ -20,15 +23,32 @@ def ensure_dirs(base: Path = DATA_ROOT) -> None:
     (base / "runs").mkdir(parents=True, exist_ok=True)
 
 
-def _write_json_atomic(path: Path, obj: Any) -> None:
+def _with_sharing_retry(operation, *args, **kwargs):
+    # Windows may temporarily deny both opening a file and renaming over it.
+    for attempt in range(6):
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError as error:
+            # Python's Windows CRT open() sometimes reports only EACCES.
+            code = getattr(error, "winerror", None)
+            if attempt == 5 or not (code in {5, 32, 33} or (
+                    code is None and os.name == "nt" and error.errno == errno.EACCES)):
+                raise
+            time.sleep(0.01 * (2 ** attempt))
+
+
+def _write_json_atomic(path: Path, obj: Any, *, temp_dir: Path | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = (temp_dir or path.parent) / f"{path.name}.{uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        _with_sharing_retry(tmp.replace, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(_with_sharing_retry(path.read_text, encoding="utf-8"))
 
 
 def _append_jsonl(path: Path, obj: Any) -> None:

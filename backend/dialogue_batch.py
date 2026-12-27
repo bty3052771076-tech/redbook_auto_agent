@@ -15,7 +15,10 @@ from src.workflow.content_evidence import news_source_beijing_date
 
 BEIJING = timezone(timedelta(hours=8))
 DAILY_COLUMNS = {"daily_news": "每日新闻", "ai_digest": "每日AI资讯",
+                 "daily_news_v2": "每日新闻v2", "ai_digest_v2": "每日AI讯息v2",
                  "daily_wow": "每日我去", "ai_wool": "AI鸡蛋", "global_map": "全球事件关注图"}
+
+_EDITION = re.compile(r'(每日新闻|(?:每日\s*)?AI\s*(?:资讯|讯息|信息))\s*(?:v\s*2(?!\d)|\(\s*v\s*2\s*\))', re.I)
 
 _TOPIC_SYNONYMS = {
     "女性权益": ("女性权益", "女性", "妇女", "女童", "女权", "性别平等", "职场性别", "反家暴", "妇联"),
@@ -31,7 +34,7 @@ _IGNORED_REQUIREMENT_WORDS = {
 def is_quality_only_topic(phrase: str) -> bool:
     """Quality checks are not literal subject keywords that must appear in a post."""
     atom = (r"(?:日期(?:明确|可核验)?|内容(?:完整|真实|准确)|(?:来源|信源)(?:可靠|可核验)|"
-            r"真实|新鲜|不重复|可核验|完整)")
+            r"原文依据|真实|新鲜|互?不重复|可核验|完整)")
     return bool(re.fullmatch(atom + r"(?:(?:且|和|与|及|、|并且)?" + atom + r")*", phrase.strip()))
 
 
@@ -57,7 +60,7 @@ def explicit_requirements(text: str) -> list[dict]:
     if not normalized:
         return []
     patterns = (
-        r"(?:必须|务必|需要|需|要|记得|请)?(?:包含|涵盖|包括|加入|加上|写一条|有)\s*(?:一条|一篇|1条|1篇)?\s*([^，,。！？；;\n]{2,24}?)(?:的)?(?:新闻|资讯|讯息|动态|事件|报道)",
+        r"(?:必须|务必|需要|需|要|记得|请)?(?:包含|涵盖|包括|加入|加上|写一条|(?<![具富含所现持拥带附])有)\s*(?:一条|一篇|1条|1篇)?\s*([^，,。！？；;\n]{2,24}?)(?:的)?(?:新闻|资讯|讯息|动态|事件|报道)",
         r"其中(?:要有|需有|必须有|至少有一[条篇]|包含)\s*([^，,。！？；;\n]{2,24})",
     )
     found: list[dict] = []
@@ -66,6 +69,9 @@ def explicit_requirements(text: str) -> list[dict]:
         for match in re.finditer(pattern, normalized, re.I):
             prefix = re.split(r"[,，。！？；;\n]", normalized[:match.start()])[-1]
             if re.search(r"(?:不要|不用|无需|不必|不需要|别)\s*$", prefix):
+                continue
+            if (re.search(r"优先|偏好|偏向|倾向|尽量|最好|建议", prefix)
+                    and not re.search(r"必须|务必|至少|需要", match.group() + prefix)):
                 continue
             topic = _clean_topic_phrase(match.group(1))
             if not topic or topic.lower() in seen:
@@ -130,20 +136,32 @@ def same_news_story_items(item_a: NewsItem, item_b: NewsItem) -> bool:
     return False
 
 
+def is_managed(text):
+    return bool(re.match(r'^(?:请\s*)?完全托管\s*[：:]', text.strip()))
+
+
 def request_permissions(text):
     text = unicodedata.normalize("NFKC", text).strip()
     # Only original user commands may authorize side effects, never tool output.
-    command = bool(re.search(r"(?:生成|制作|写)(?:今天|今日|的|\s|[0-9一二两三四五六七八九十])+", text))
+    managed = is_managed(text)
+    text = re.sub(r"^(?:请\s*)?完全托管\s*:\s*", "", text)
+    text = re.sub(r"^((?:请)?(?:生成|制作|写))北京时间\s*(?:今[日天]|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日)"
+                  r"\s*的?\s*(?=[1-9一二两三四五六七八九十]\d?\s*[条篇])", r"\1", text)
+    command = bool(re.search(r"(?:生成|制作|写)(?:今天|今日|的|\s|[0-9一二两三四五六七八九十])+", text)
+                   or re.search(r"(?:生成|制作|写)(?:一份|一版)?(?:" + _EDITION.pattern + ")", text, re.I))
     command &= not bool(re.match(r"(?:请)?(?:查看|查询|解释|为什么|如何|怎么|不要|不用|无需|不必|别)", text))
     before_command = re.split(r'生成|制作|写', text, maxsplit=1)[0]
     command &= not bool(re.search(r'如何|怎么|怎样|是否|能否|请问|我想知道|告诉我|教我', before_command))
-    local = bool(re.search(r"(?:只|仅)[^，,。；;\n]{0,8}本地|(?:不要|不用|无需|不必|不需要|别)\s*(?:保存|存入|存到|上传|提交)", text))
+    local = bool(re.search(r"(?:只|仅)[^，,。；;\n]{0,8}本地|(?:不要|不用|无需|不必|不需要|别|不)\s*(?:保存|存入|存到|上传|提交)", text))
     upload = bool(re.search(r'(?:上传|保存|存入|存到).{0,15}(?:草稿|小红书)', text))
     upload &= not bool(re.search(r'如何|怎么|怎样|是否|能否|请问|不要|不用|无需|不必|不需要|别', text))
     sync_request = r"(?:同步|刷新)[^,，。！？；;\n]{0,12}(?:账号|帖子|数据|偏好)"
     sync_denied = bool(re.search(rf"(?:不(?:要|用|必|需要|再)?|无需|禁止|别|跳过)\s*(?:先|再|进行)?\s*{sync_request}", text))
+    # Only the user's specific account-preference instruction allows one bounded read.
+    preference_read = (managed and re.search(r"(?:^|[,。;:：\n])\s*(?:请)?(?:根据|参考|依据|结合)账号(?:的)?(?:读者|用户|粉丝)偏好", text)
+                       and not re.search(r"已有|只用本地|仅用本地|不(?:要)?(?:同步|刷新|访问|读取)(?!额度)|禁止同步|无需同步", text))
     return {"generate": command, "save": (command or upload) and not local, "save_denied": local,
-            "sync": command and not sync_denied and bool(re.search(sync_request, text)),
+            "sync": command and not sync_denied and bool(re.search(sync_request, text) or preference_read),
             "sync_denied": sync_denied}
 
 
@@ -170,8 +188,13 @@ def daily_request(text):
     if not permissions['generate']:
         return {}
     targets = {}
+    for match in _EDITION.finditer(text):
+        prefix = re.split(r"[,，。！？；;\n]", text[:match.start()])[-1]
+        if not re.search(r"(?:不要|不用|无需|不必|不需要|别|跳过|不)\s*(?:生成|制作|写)?\s*(?:\d+|一)?[篇份条版]?\s*$", prefix):
+            targets["daily_news_v2" if match[1] == "每日新闻" else "ai_digest_v2"] = 1
+    text = _EDITION.sub("合集", text)
     for matched in re.finditer(r"(?<!\d)([1-9]\d?|[一二两三四五六七八九十])\s*[条篇]\s*"
-                               r"(?:(?:今天|今日)(?:的)?\s*)?(每日新闻|(?:每日\s*)?AI\s*(?:资讯|讯息)|每日我去|(?:每日)?AI(?:鸡蛋|福利|羊毛)|(?:每日)?(?:全球事件关注图|全球新闻热力图))", text, re.I):
+                               r"(?:(?:今天|今日)(?:的)?\s*)?(每日新闻|(?:每日\s*)?AI\s*(?:资讯|讯息|信息)|每日我去|(?:每日)?AI(?:鸡蛋|福利|羊毛)|(?:每日)?(?:全球事件关注图|全球新闻热力图))", text, re.I):
         prefix = re.split(r"[,，。！？；;\n]", text[:matched.start()])[-1]
         if re.search(r"(?:不要|不用|无需|不必|不需要|别|跳过|不)\s*(?:生成|制作|写)?\s*$", prefix):
             continue
@@ -250,8 +273,10 @@ def additive_request(text):
     if not re.search(r"再(?:加|生成|写|来|补)?|新增|追加|另外(?:再)?|多(?:写|加|来)", text):
         return {}
     targets = {}
+    if _EDITION.search(text):
+        return {"targets": daily_request("生成今日" + text).get("targets", {})}
     for matched in re.finditer(r"(?<!\d)([1-9]\d?|[一二两三四五六七八九十])\s*[条篇]\s*(?:(?:今天|今日)(?:的)?\s*)?"
-                               r"(每日新闻|(?:每日\s*)?AI\s*(?:资讯|讯息)|每日我去|(?:每日)?AI(?:鸡蛋|福利|羊毛))", text, re.I):
+                               r"(每日新闻|(?:每日\s*)?AI\s*(?:资讯|讯息|信息)|每日我去|(?:每日)?AI(?:鸡蛋|福利|羊毛))", text, re.I):
         prefix = re.split(r"[,，。！？；;\n]", text[:matched.start()])[-1]
         if re.search(r"(?:不要|不用|无需|不必|不需要|别|跳过)\s*$", prefix):
             continue
@@ -279,7 +304,8 @@ def draft_inventory(post_ids, day, *, base=None, include_history=False, actions=
             if not include_history:
                 continue
         receipt = has_current_draft_receipt(post, platform="xhs")
-        column = (post.platform.get("dialogue") or {}).get("column")
+        column = ((post.platform.get("dialogue") or {}).get("column")
+                  or (post.platform.get("edition_v2") or {}).get("column"))
         if not column:
             if "news" in post.platform:
                 column = (post.platform["news"] or {}).get("column") or "daily_news"

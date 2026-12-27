@@ -166,3 +166,14 @@ Thumbs.db
 !docs/images/readme-models.png
 !docs/images/readme-capabilities.png
 !docs/images/readme-progress.png
+
+# Only the four licensed brand icons used by the local edition renderer.
+!/backend/assets/
+/backend/assets/*
+!/backend/assets/edition/
+/backend/assets/edition/*
+!/backend/assets/edition/gemini-color.png
+!/backend/assets/edition/grok.png
+!/backend/assets/edition/openai.png
+!/backend/assets/edition/claude-color.png
+!/backend/assets/edition/LICENSE.txt

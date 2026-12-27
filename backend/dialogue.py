@@ -1,6 +1,7 @@
 """Non-blocking conversation host; the child runs the real framework agent."""
 from __future__ import annotations
 
+import errno
 import os
 import json
 from pathlib import Path
@@ -10,15 +11,25 @@ from threading import Lock, Thread
 import time
 from uuid import uuid4
 
+import psycopg
+from psycopg_pool import PoolTimeout
+
 from src.agent.capabilities.models import safe
 from src.integrations.local_process import terminate_task_tree, release_process_services
 from src.workflow.resources import process_alive, process_identity
 
-from .dialogue_store import ACTIVE, DialogueStore
+from .dialogue_store import ACTIVE, DialogueStore, event_time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORY = ROOT / 'data/dialogue'
+
+
+def _storage_failure(exc):
+    return (isinstance(exc, (psycopg.Error, PoolTimeout))
+            or isinstance(exc, OSError) and (
+                exc.errno in {errno.EIO, errno.ENOSPC, errno.EROFS}
+                or getattr(exc, 'winerror', None) in {21, 112, 1117, 1167}))
 
 
 class DialogueService:
@@ -45,9 +56,14 @@ class DialogueService:
                 and not process_alive(state['pid'], state['process_identity'])):
             self.store.abandon(cid, state['execution_id'])
             final = 'cancelled' if state['state'] == 'stopping' and state['input'].get('control') == 'cancel' else 'paused'
-            self.store.transition(cid, expected_execution_id=state['execution_id'], state=final, pid=None, process_identity=None)
-            self.store.event(cid, 'host/recovered', {'text': '执行进程已退出，已保留检查点和产物；未知动作不会自动重放。'},
-                             key='recovered:' + state['execution_id'])
+            goal = state['goal']
+            if state['state'] != 'stopping' and goal.get('state') == 'active':
+                goal = {**goal, 'state': 'paused', 'version': goal['version'] + 1,
+                        'reason': '执行进程已退出，未确认的动作不会自动重放。'}
+            if self.store.transition(cid, expected_execution_id=state['execution_id'], expected_state=state['state'],
+                                     expected_goal=state['goal'], goal=goal, state=final, pid=None, process_identity=None):
+                self.store.event(cid, 'host/recovered', {'text': '执行进程已退出；请核对已落盘稿件及回执，未知动作不会自动重放。'},
+                                 key='recovered:' + state['execution_id'])
         return self.store.snapshot(cid)
 
     def environment(self, frozen=None):
@@ -128,7 +144,7 @@ class DialogueService:
             return self.snapshot(cid)
         self.store.query('''UPDATE agent.dialogue_requests SET status='superseded',updated_at=%s
             WHERE namespace=%s AND conversation_id=%s AND status='pending' ''',
-            (time.time(), self.store.namespace, cid))
+            (event_time(), self.store.namespace, cid))
         return self._start(cid, {'kind': 'message', 'text': text, 'message_id': client_id})
 
     def goal(self, cid, request):
@@ -148,7 +164,7 @@ class DialogueService:
             if action == "set":
                 if not ready or stage in {"active", "paused", "blocked"}:
                     raise ValueError("GOAL_BUSY: 请结束本轮，并先清除已有目标")
-                updated = {"id": uuid4().hex, "started_at": time.time(), "turns": 0, "state": "active"}
+                updated = {"id": uuid4().hex, "started_at": event_time(), "turns": 0, "state": "active"}
             else:
                 if not old or stage in {"cleared", "completed"} and action != "clear":
                     raise ValueError("GOAL_NOT_ACTIVE: 目标已结束")
@@ -173,7 +189,7 @@ class DialogueService:
             if action == "resume" and updated["turns"] >= updated["max_turns"]:
                 raise ValueError("GOAL_LIMIT_REACHED: 调高轮次上限后再恢复")
             if action == "complete":
-                updated["ended_at"] = time.time()
+                updated["ended_at"] = event_time()
             updated.update(version=version + 1, reason="人工验收已确认。" if action == "complete" else "")
             if not self.store.transition(cid, expected_goal=old, expected_state=session["state"], goal=updated):
                 raise ValueError("GOAL_CHANGED: 执行或目标已更新，请刷新")
@@ -238,8 +254,8 @@ class DialogueService:
             if (state['goal'].get('state') in {'active', 'paused', 'blocked'}
                     or inputs['kind'] == 'goal' or text in {'继续', '接着', '恢复', '继续完成', '继续当前任务'}):
                 permissions = {k: {**v, 'execution_id': execution} for k, v in state['permissions'].items() if v.get('denied')}
-            inputs = {**inputs, 'round_started_at': (state['input'].get('round_started_at') or time.time())
-                      if inputs['kind'] == 'resume' else time.time()}
+            inputs = {**inputs, 'round_started_at': (state['input'].get('round_started_at') or event_time())
+                      if inputs['kind'] == 'resume' else event_time()}
             next_model_env = {}
             if inputs['kind'] == 'resume':
                 permissions = {k: {**v, 'execution_id': execution} for k, v in state['permissions'].items()
@@ -328,6 +344,26 @@ class DialogueService:
                     'allowed_decisions': ['answer'], 'arguments': {}}, key='exit:' + execution)
         except Exception as exc:
             text = self.current.redact(str(exc))[:2000]
+            if _storage_failure(exc):
+                # Never classify lost storage as an expired model or replay an uncertain write.
+                if process is not None and process.poll() is None:
+                    process.communicate()
+                try:
+                    state = self.store.session(cid)
+                    if state['execution_id'] == execution and state['state'] in {'starting', 'running'}:
+                        self.store.abandon(cid, execution)
+                        goal = state['goal']
+                        if goal.get('state') == 'active':
+                            goal = {**goal, 'state': 'paused', 'version': goal['version'] + 1}
+                        if self.store.transition(cid, expected_execution_id=execution, expected_state=state['state'],
+                                                 expected_goal=state['goal'], goal=goal, state='paused',
+                                                 pid=None, process_identity=None):
+                            self.store.event(cid, 'host/error', {'text': '数据库或磁盘读写失败，任务暂停。请检查工作盘和 PostgreSQL，'
+                                              '核对最近的稿件与回执，不自动重放未知动作。'})
+                except (psycopg.Error, PoolTimeout, OSError):
+                    # snapshot() reconciles the dead worker once storage is back online.
+                    pass
+                return
             state = self.store.session(cid)
             if state['execution_id'] == execution and state['state'] != 'stopping':
                 self.store.transition(cid, expected_execution_id=execution, state='waiting_input')
@@ -387,7 +423,7 @@ class DialogueService:
             if action == 'cancel':
                 self.store.query('''UPDATE agent.dialogue_requests SET status='cancelled',updated_at=%s
                     WHERE namespace=%s AND conversation_id=%s AND execution_id=%s AND status='pending' ''',
-                    (time.time(), self.store.namespace, cid, execution))
+                    (event_time(), self.store.namespace, cid, execution))
             self.store.event(cid, 'host/stopping', {'action': action, 'text': '正在停止对应执行；已保留产物和未知动作。'})
             self.store.event(cid, 'user/control', {'action': action,
                 'text': '用户已取消旧执行，不恢复旧计划。' if action == 'cancel' else '用户暂停了旧轮次，未开始动作不得执行。'})

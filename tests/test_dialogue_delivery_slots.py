@@ -243,6 +243,24 @@ def test_unclaimed_writer_blocks_replace_then_new_execution_fences_it(dialogue_s
     assert not store.reserve_delivery(cid, new_execution, goal['id'], 'create_image', 'image', 'create_image:old', 2)
 
 
+@pytest.mark.parametrize('managed', [False, True])
+@pytest.mark.parametrize('migrate', [False, True])
+def test_attempt_limit_never_replaces_slot_limit(dialogue_store, managed, migrate):
+    store, cid = dialogue_store
+    execution, goal = begin(store, cid, migrate=migrate)
+    if managed:
+        goal['objective'] = '完全托管：生成1条每日新闻。'
+        store.transition(cid, goal=goal)
+    for index in range(2):
+        key = f'failed-{index}'
+        assert reserve(store, cid, execution, goal, key)
+        action(store, cid, execution, 'generate_news', {'column': 'daily_news'},
+               {'ok': False, 'error_code': 'MATERIAL_GENERATION_FAILED'}, key=key)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        accepted = list(pool.map(lambda i: reserve(store, cid, execution, goal, f'next-{i}'), range(3)))
+    assert sum(accepted) == (1 if managed else 0)
+
+
 def test_replacement_limit_and_total_generation_budget(dialogue_store):
     store, cid = dialogue_store
     execution, goal = begin(store, cid, target=2, drafts=[draft()])

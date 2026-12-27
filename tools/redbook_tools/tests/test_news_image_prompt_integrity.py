@@ -91,13 +91,32 @@ def test_no_keyword_scene_replacement_for_regulator_or_finance():
         assert "下行趋势线" not in prompt and "财经分析人员" not in prompt
 
 
+def test_numeric_caption_not_drawn():
+    lead = "某服装公司在港交所挂牌上市，开盘价报11港元，市值约24.54亿港元。"
+    hint = lead + lead[:-1] + "的概念示意，采用非写实新闻插画。"
+    prompt = auto_image._build_aliyun_image_prompt(title="服装公司上市", body=lead, topics=[], prompt_hint=hint)
+    assert "挂牌上市" in prompt and "11港元" not in prompt and "24.54" not in prompt
+    assert auto_image._news_image_fact_context(lead) == lead
+
+
+def test_no_fabricated_charts():
+    lead = "投资组合市值缩水18.1万亿美元。"
+    args = dict(title="投资组合市值下降", body=lead, prompt_hint=lead + "绘制：科技芯片色块的位置降低。")
+    for prompt in (auto_image._build_aliyun_image_prompt(**args, topics=[]),
+                   auto_image._build_minimax_news_image_prompt(**args)):
+        assert "禁止行情曲线" in prompt and "不添加其他资产" in prompt
+        assert "科技芯片" in prompt and "18.1" not in prompt
+    args.update(title="学校恢复上课", body="教学楼已重新开放。", prompt_hint="教室内恢复上课。")
+    assert "行情" not in auto_image._build_aliyun_image_prompt(**args, topics=[])
+
+
 def test_v3_scene_first_positive_template_has_bounded_overhead():
     scene = "监管人员与平台代表在会面地点讨论用户数据处理情况，双方仍在沟通阶段。"
     title = "监管部门要求平台说明用户数据处理情况"
     prompt = auto_image._build_aliyun_image_prompt(
         title=title, body="完整正文仍用于审核，不作为画面分镜。", topics=["财经"], prompt_hint=scene,
     )
-    assert auto_image.NEWS_IMAGE_PROMPT_VERSION == "2026-12-10-single-scene-v10"
+    assert auto_image.NEWS_IMAGE_PROMPT_VERSION == "2026-12-16-single-scene-v12"
     assert prompt.startswith(f"{scene}\n")
     assert prompt.count(scene) == 1
     assert title not in prompt and "完整正文" not in prompt

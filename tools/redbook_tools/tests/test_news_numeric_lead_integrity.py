@@ -139,6 +139,37 @@ def test_lead_gate_accepts_complete_event_and_later_contextual_detail():
     assert not w._daily_news_content_lacks_lead_event(body(SETTLER_LEAD + SETTLER_TAIL))
 
 
+def test_staged_numeric_feedback_includes_mismatched_roles_alongside_wrong_total(monkeypatch):
+    import json
+
+    picked = source()
+    wrong = SETTLER_LEAD.replace("100名", "9000名").replace("人员受伤", "人员死亡") + SETTLER_TAIL
+    monkeypatch.setattr(w, "generate_draft", lambda *a, **kw: {
+        "title": "西岸定居者袭击返家家庭", "body": body(wrong), "topics": ["每日新闻"]})
+    prompts = []
+
+    def patch(*args, **kwargs):
+        prompts.append(kwargs["user_prompt"])
+        return {"content": SETTLER_LEAD + SETTLER_TAIL}
+
+    monkeypatch.setattr(w, "generate_json", patch)
+    monkeypatch.setattr(w, "save_post", lambda *a, **kw: None)
+    monkeypatch.setattr(w, "save_revision", lambda *a, **kw: None)
+    with w.ModelWorkQueues(llm_workers=1, image_workers=1) as queues:
+        queues.pipeline_version = "staged_v2"
+        w._prepare_daily_news_candidate(
+            candidate_index=1, picked=picked, cfgs=[LLMConfig(provider="fake", model="fake", api_key="test")],
+            asset_paths=[], copy_assets=False, auto_image_enabled=False, prompt_norm="国际新闻",
+            viewpoint_norm="无视角评价", target_count=1, single_material_mode=False, base_meta={},
+            progress_callback=None, model_queues=queues, post_quality_callback=None, prepared=(picked, {}, {}, picked))
+    assert len(prompts) == 1
+    assert SETTLER_SOURCE in prompts[0]
+    assert "JSON 首字段 reporting_evidence" not in prompts[0]
+    info, _ = json.JSONDecoder().raw_decode(prompts[0].split("未得到材料支持的数量或统计口径：", 1)[1])
+    assert any("9000名" in c for c in info["正文中的未通过分句"])
+    assert "3名以色列安全人员死亡" in info["正文中的未通过分句"]
+
+
 @pytest.mark.parametrize("repair_valid", [True, False])
 def test_candidate_rewrites_unverified_quantity_once_and_rechecks_it(monkeypatch, repair_valid):
     picked = source()

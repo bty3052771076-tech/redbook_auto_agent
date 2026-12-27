@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1900" height="1950" viewBox="0 0 1900 1950" role="img" aria-labelledby="title desc">
+<title id="title">采编智能体整体架构，2026年11月6日源码核对</title>
+<desc id="desc">由React界面、FastAPI控制层、无窗口CLI与LangGraph执行层、五类内容工作流、共享能力、PostgreSQL及本地运行区组成。公开发布在独立GUI中未开放，最新内存优化待实测。</desc>
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="none" stroke="#52646b" stroke-width="1.4"/></marker></defs>
+<style>text{font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;letter-spacing:0;fill:#17262e}.title{font-size:36px;font-weight:700}.subtitle{font-size:17px;fill:#50636d}.section{font-size:23px;font-weight:700}.nodeTitle{font-size:21px;font-weight:700}.body{font-size:17px;fill:#38505b}.small{font-size:15px;fill:#50636d}.edge{stroke:#52646b;stroke-width:2;fill:none;marker-end:url(#arrow)}.optional{stroke-dasharray:7 5}</style>
+<rect width="1900" height="1950" fill="#fff"/>
+<text x="64" y="64" class="title">采编智能体 · 整体架构</text>
+<text x="64" y="100" class="subtitle">独立程序 redbook_agent · 源码 730d70e · 2026-11-06 静态核对 · 分层总览，精确调用与恢复分支见配套文档</text>
+<rect x="56" y="140" width="1788" height="194" rx="6" fill="#eef6fc" stroke="#9fbfd4"/>
+<text x="80" y="175" class="section">01  用户界面 · React / TypeScript / Vite</text>
+<text x="80" y="202" class="small">工作台默认 127.0.0.1:8786；与平台上传浏览器分离</text>
+<rect x="80" y="218" width="333.6" height="100" rx="5" fill="#fff" stroke="#9fbfd4"/>
+<text x="97" y="248" class="nodeTitle">对话任务</text>
+<text x="97" y="277" class="body">一句话创建、继续、修改目标</text>
+<text x="97" y="301" class="body">原始消息与助手进度回复</text>
+<rect x="431.6" y="218" width="333.6" height="100" rx="5" fill="#fff" stroke="#9fbfd4"/>
+<text x="448.6" y="248" class="nodeTitle">可编辑计划</text>
+<text x="448.6" y="277" class="body">栏目、数量、方向、交付方式</text>
+<text x="448.6" y="301" class="body">本地识别 + 可选模型校准</text>
+<rect x="783.2" y="218" width="333.6" height="100" rx="5" fill="#fff" stroke="#9fbfd4"/>
+<text x="800.2" y="248" class="nodeTitle">草稿与运行记录</text>
+<text x="800.2" y="277" class="body">生成 / 审核 / 保存 / 回读计数</text>
+<text x="800.2" y="301" class="body">任务与技术日志按需加载</text>
+<rect x="1134.8000000000002" y="218" width="333.6" height="100" rx="5" fill="#fff" stroke="#9fbfd4"/>
+<text x="1151.8000000000002" y="248" class="nodeTitle">连接与模型</text>
+<text x="1151.8000000000002" y="277" class="body">主控、写稿、生图分别绑定</text>
+<text x="1151.8000000000002" y="301" class="body">默认角色与本次覆盖</text>
+<rect x="1486.4" y="218" width="333.6" height="100" rx="5" fill="#fff" stroke="#9fbfd4"/>
+<text x="1503.4" y="248" class="nodeTitle">能力与信源</text>
+<text x="1503.4" y="277" class="body">工具 / MCP / SKILLS / 记忆</text>
+<text x="1503.4" y="301" class="body">信源健康与 AI 鸡蛋图库</text>
+<rect x="56" y="382" width="1788" height="194" rx="6" fill="#eaf7f3" stroke="#94c8b8"/>
+<text x="80" y="417" class="section">02  控制服务 · FastAPI / Uvicorn</text>
+<text x="80" y="444" class="small">一个本机 Web 服务；核心数据依赖 PostgreSQL，未就绪则明确报错</text>
+<rect x="80" y="460" width="333.6" height="100" rx="5" fill="#fff" stroke="#94c8b8"/>
+<text x="97" y="490" class="nodeTitle">本机会话保护</text>
+<text x="97" y="519" class="body">Host / Origin / Cookie 校验</text>
+<text x="97" y="543" class="body">写入请求头与浏览器安全策略</text>
+<rect x="431.6" y="460" width="333.6" height="100" rx="5" fill="#fff" stroke="#94c8b8"/>
+<text x="448.6" y="490" class="nodeTitle">任务识别</text>
+<text x="448.6" y="519" class="body">规则提取和持续回合路由</text>
+<text x="448.6" y="543" class="body">LLM 校准候选需用户采用</text>
+<rect x="783.2" y="460" width="333.6" height="100" rx="5" fill="#fff" stroke="#94c8b8"/>
+<text x="800.2" y="490" class="nodeTitle">PlanService</text>
+<text x="800.2" y="519" class="body">计划版本、字段校验、确认</text>
+<text x="800.2" y="543" class="body">冻结模型与能力配置</text>
+<rect x="1134.8000000000002" y="460" width="333.6" height="100" rx="5" fill="#fff" stroke="#94c8b8"/>
+<text x="1151.8000000000002" y="490" class="nodeTitle">ConversationService</text>
+<text x="1151.8000000000002" y="519" class="body">目标 / 回合 / 剩余任务管理</text>
+<text x="1151.8000000000002" y="543" class="body">继续、改要求、暂停与取消</text>
+<rect x="1486.4" y="460" width="333.6" height="100" rx="5" fill="#fff" stroke="#94c8b8"/>
+<text x="1503.4" y="490" class="nodeTitle">Workbench</text>
+<text x="1503.4" y="519" class="body">幂等提交，限制活动任务</text>
+<text x="1503.4" y="543" class="body">启动子进程、收集日志</text>
+<rect x="56" y="624" width="1788" height="194" rx="6" fill="#edf6ec" stroke="#a2c59b"/>
+<text x="80" y="659" class="section">03  执行内核 · 无窗口 CLI + LangGraph</text>
+<text x="80" y="686" class="small">与 Web 服务分离的 Python 子进程；栏目由编排器推进，栏目内部可以并发</text>
+<rect x="80" y="702" width="421.5" height="100" rx="5" fill="#fff" stroke="#a2c59b"/>
+<text x="97" y="732" class="nodeTitle">CLI 领域绑定</text>
+<text x="97" y="761" class="body">apps.cli editorial-agent</text>
+<text x="97" y="785" class="body">关联目标、模型、工具和运行身份</text>
+<rect x="519.5" y="702" width="421.5" height="100" rx="5" fill="#fff" stroke="#a2c59b"/>
+<text x="536.5" y="732" class="nodeTitle">LangGraph 状态机</text>
+<text x="536.5" y="761" class="body">同步 → 计划 → 生成 → 审核</text>
+<text x="536.5" y="785" class="body">交付 / 恢复 / 下一栏目 / 汇总</text>
+<rect x="959" y="702" width="421.5" height="100" rx="5" fill="#fff" stroke="#a2c59b"/>
+<text x="976" y="732" class="nodeTitle">ToolDispatcher</text>
+<text x="976" y="761" class="body">阶段许可、依赖、撤销与快照</text>
+<text x="976" y="785" class="body">调用审计；模型不能越权</text>
+<rect x="1398.5" y="702" width="421.5" height="100" rx="5" fill="#fff" stroke="#a2c59b"/>
+<text x="1415.5" y="732" class="nodeTitle">持久恢复</text>
+<text x="1415.5" y="761" class="body">PG 检查点 + 逐篇产物</text>
+<text x="1415.5" y="785" class="body">保留成功结果，补齐可重试缺口</text>
+<rect x="56" y="866" width="1788" height="194" rx="6" fill="#f8f1f5" stroke="#d3adbf"/>
+<text x="80" y="901" class="section">04  五类内容工作流</text>
+<text x="80" y="928" class="small">复用 tools/redbook_tools 内置工具包；不依赖旧 redbook_workflow 目录</text>
+<rect x="80" y="944" width="333.6" height="100" rx="5" fill="#fff" stroke="#d3adbf"/>
+<text x="97" y="974" class="nodeTitle">每日新闻</text>
+<text x="97" y="1003" class="body">统一采集、读者软偏好、查重</text>
+<text x="97" y="1027" class="body">正文 / 评价 / 模型配图</text>
+<rect x="431.6" y="944" width="333.6" height="100" rx="5" fill="#fff" stroke="#d3adbf"/>
+<text x="448.6" y="974" class="nodeTitle">每日 AI 讯息</text>
+<text x="448.6" y="1003" class="body">模型与厂商事件优先、近两天</text>
+<text x="448.6" y="1027" class="body">≤800 字符正文 + 本地卡片</text>
+<rect x="783.2" y="944" width="333.6" height="100" rx="5" fill="#fff" stroke="#d3adbf"/>
+<text x="800.2" y="974" class="nodeTitle">每日我去</text>
+<text x="800.2" y="1003" class="body">反常事件、日期核验与标识</text>
+<text x="800.2" y="1027" class="body">戏谑评价 + 恶搞配图</text>
+<rect x="1134.8000000000002" y="944" width="333.6" height="100" rx="5" fill="#fff" stroke="#d3adbf"/>
+<text x="1151.8000000000002" y="974" class="nodeTitle">AI 鸡蛋</text>
+<text x="1151.8000000000002" y="1003" class="body">可领取条件、活动时效核验</text>
+<text x="1151.8000000000002" y="1027" class="body">参考原图 + 人设图双图编辑</text>
+<rect x="1486.4" y="944" width="333.6" height="100" rx="5" fill="#fff" stroke="#d3adbf"/>
+<text x="1503.4" y="974" class="nodeTitle">全球事件关注图</text>
+<text x="1503.4" y="1003" class="body">事件证据、地理位置与筛选</text>
+<text x="1503.4" y="1027" class="body">本地真实底图与地图渲染</text>
+<rect x="56" y="1108" width="1788" height="218" rx="6" fill="#fff8e8" stroke="#d5c383"/>
+<text x="80" y="1143" class="section">05  共享能力与资源控制</text>
+<text x="80" y="1170" class="small">这些是内部模块及可选适配，不代表分别部署了多个自治智能体</text>
+<rect x="80" y="1186" width="333.6" height="124" rx="5" fill="#fff" stroke="#d5c383"/>
+<text x="97" y="1216" class="nodeTitle">新闻材料</text>
+<text x="97" y="1245" class="body">统一 API / RSS 注册与采集</text>
+<text x="97" y="1269" class="body">AI 专属采集与福利采集</text>
+<text x="97" y="1293" class="body">健康诊断、超时与请求预算</text>
+<rect x="431.6" y="1186" width="333.6" height="124" rx="5" fill="#fff" stroke="#d5c383"/>
+<text x="448.6" y="1216" class="nodeTitle">模型适配</text>
+<text x="448.6" y="1245" class="body">主控 / 写稿 / 生图职责分离</text>
+<text x="448.6" y="1269" class="body">Chat / Responses / Messages</text>
+<text x="448.6" y="1293" class="body">图像走专用适配与缓存</text>
+<rect x="783.2" y="1186" width="333.6" height="124" rx="5" fill="#fff" stroke="#d5c383"/>
+<text x="800.2" y="1216" class="nodeTitle">记忆与上下文</text>
+<text x="800.2" y="1245" class="body">目标事实 + 显式记忆 + RAG</text>
+<text x="800.2" y="1269" class="body">历史摘要 + 最近完整对话组</text>
+<text x="800.2" y="1293" class="body">保留原文与证据，防遗忘回流</text>
+<rect x="1134.8000000000002" y="1186" width="333.6" height="124" rx="5" fill="#fff" stroke="#d5c383"/>
+<text x="1151.8000000000002" y="1216" class="nodeTitle">MCP / SKILLS</text>
+<text x="1151.8000000000002" y="1245" class="body">按批准阶段访问只读 MCP</text>
+<text x="1151.8000000000002" y="1269" class="body">Skill 正文及附属资源读取</text>
+<text x="1151.8000000000002" y="1293" class="body">不是无限制 Shell 执行权</text>
+<rect x="1486.4" y="1186" width="333.6" height="124" rx="5" fill="#fff" stroke="#d5c383"/>
+<text x="1503.4" y="1216" class="nodeTitle">并发与内存</text>
+<text x="1503.4" y="1245" class="body">文本 / 图片有界队列与租约</text>
+<text x="1503.4" y="1269" class="body">内存压力准入、小批嵌入</text>
+<text x="1503.4" y="1293" class="body">项目服务按需回收，待实测</text>
+<rect x="56" y="1374" width="1788" height="218" rx="6" fill="#f0f3f5" stroke="#acbcc7"/>
+<text x="80" y="1409" class="section">06  持久化分工</text>
+<text x="80" y="1436" class="small">不把本地文件误画成数据库；没有将 Redis / Celery 作为核心运行依赖</text>
+<rect x="80" y="1452" width="568" height="124" rx="5" fill="#fff" stroke="#acbcc7"/>
+<text x="97" y="1482" class="nodeTitle">PostgreSQL + pgvector</text>
+<text x="97" y="1511" class="body">会话、目标、检查点、逐篇产物、阶段缓存</text>
+<text x="97" y="1535" class="body">能力快照 / 调用审计 / 模型请求租约</text>
+<text x="97" y="1559" class="body">知识文档 + 384 维向量与文本融合检索</text>
+<rect x="666" y="1452" width="568" height="124" rx="5" fill="#fff" stroke="#acbcc7"/>
+<text x="683" y="1482" class="nodeTitle">redbook_runtime 本地产物</text>
+<text x="683" y="1511" class="body">稿件 JSON、图片、地图、参考图库</text>
+<text x="683" y="1535" class="body">任务日志、来源快照、可读检查点投影</text>
+<text x="683" y="1559" class="body">平台动作账本和保存证据仍保留在文件中</text>
+<rect x="1252" y="1452" width="568" height="124" rx="5" fill="#fff" stroke="#acbcc7"/>
+<text x="1269" y="1482" class="nodeTitle">本机配置与账号状态</text>
+<text x="1269" y="1511" class="body">环境配置、模型注册表与本机凭据存储</text>
+<text x="1269" y="1535" class="body">专用 Chrome profile 与平台登录态</text>
+<text x="1269" y="1559" class="body">不应作为源码上传，也不应进入知识库</text>
+<rect x="56" y="1640" width="1788" height="194" rx="6" fill="#f4f5f0" stroke="#b7c0a4"/>
+<text x="80" y="1675" class="section">07  外部依赖与交付边界</text>
+<text x="80" y="1702" class="small">由上方对应采集器、模型适配器与平台工具访问；不是数据库向外部服务发起调用</text>
+<rect x="80" y="1718" width="568" height="100" rx="5" fill="#fff" stroke="#b7c0a4"/>
+<text x="97" y="1748" class="nodeTitle">信源与可选本地服务</text>
+<text x="97" y="1777" class="body">新闻原站 / API / RSS；RSSHub / AIHOT</text>
+<text x="97" y="1801" class="body">World Monitor 来源补充与地图资源</text>
+<rect x="666" y="1718" width="568" height="100" rx="5" fill="#fff" stroke="#b7c0a4"/>
+<text x="683" y="1748" class="nodeTitle">模型厂商与本机代理</text>
+<text x="683" y="1777" class="body">MiniMax / 用户配置的其他文本平台</text>
+<text x="683" y="1801" class="body">CC Switch / OpenCodex / MiniMax 生图</text>
+<rect x="1252" y="1718" width="568" height="100" rx="5" fill="#fff" stroke="#b7c0a4"/>
+<text x="1269" y="1748" class="nodeTitle">平台草稿箱</text>
+<text x="1269" y="1777" class="body">专用 profile 串行保存 → 回读确认</text>
+<text x="1269" y="1801" class="body">独立 GUI 不开放公开发布；未知结果先核对</text>
+<path d="M950 337 V376" class="edge"/>
+<text x="974" y="363" class="small">用户操作 / HTTP</text>
+<path d="M950 579 V618" class="edge"/>
+<text x="974" y="605" class="small">确认后启动任务</text>
+<path d="M950 821 V860" class="edge"/>
+<text x="974" y="847" class="small">按栏目路由</text>
+<path d="M950 1063 V1102" class="edge"/>
+<text x="974" y="1089" class="small">按需调用</text>
+<path d="M950 1329 V1368" class="edge"/>
+<text x="974" y="1355" class="small">保存 / 检索 / 复用</text>
+<path d="M1845 1195 H1875 V1730 H1846" class="edge optional"/>
+<text x="64" y="1875" class="subtitle">核心约束：计划需确认 · 生成可并发 · 平台写入串行 · 结果不确定先核对 · 已完成产物尽量复用</text>
+<text x="64" y="1908" class="small">核对范围：静态源码，不代表当前模型、信源或账号已实机通过；最新内存优化的效果与稳定性仍待测试。</text>
+</svg>

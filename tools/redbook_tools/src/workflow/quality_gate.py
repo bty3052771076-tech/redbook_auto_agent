@@ -341,7 +341,61 @@ def _ai_digest_item_keys(post: Post) -> set[str]:
     return keys
 
 
+def _edition_overlap(left, right):
+    """Compare the articles, not the recurring masthead on a ten-story edition."""
+    def identities(edition):
+        stories = edition.get("stories") if isinstance(edition, Mapping) else None
+        if not isinstance(stories, list) or len(stories) != 10:
+            return []
+        result = []
+        for story in stories:
+            if not isinstance(story, Mapping) or not story.get("url") or not story.get("title"):
+                return []
+            keys = {("url", _normalized_url(story["url"]))}
+            for field in ("original", "title", "detail"):
+                value = re.sub(r"[^\w]", "", str(story.get(field) or "").casefold())
+                if value:
+                    keys.add((field, value))
+            result.append(keys)
+        return result
+
+    a, b = identities(left), identities(right)
+    if not a or not b:
+        return None
+    # One retained article can account for only one overlap, even if stories are reordered.
+    matches = 0
+    for keys in a:
+        for i, other in enumerate(b):
+            if keys & other:
+                matches += 1
+                del b[i]
+                break
+    return matches >= 8
+
+
 def _same_event(left: Post, right: Post) -> bool:
+    first = (left.platform or {}).get("edition_v2")
+    second = (right.platform or {}).get("edition_v2")
+    if (isinstance(first, Mapping) and isinstance(second, Mapping)
+            and first.get("column") == second.get("column") == "ai_digest_v2"):
+        # Compare issue contents, not recurring headlines or the benefits template.
+        def releases(issue):
+            return {str(row['name']).strip().casefold() for row in issue.get('releases') or []
+                    if isinstance(row, Mapping) and row.get('name')}
+
+        a, b = releases(first), releases(second)
+        if min(len(a), len(b)) >= 3:
+            shared = len(a & b)
+            if shared == min(len(a), len(b)):
+                return True
+            papers_a = {p.get('id') for p in first.get('papers') or [] if isinstance(p, Mapping)}
+            papers_b = {p.get('id') for p in second.get('papers') or [] if isinstance(p, Mapping)}
+            return shared >= 2 and len((papers_a & papers_b) - {None, ''}) >= 2
+    if (isinstance(first, Mapping) and isinstance(second, Mapping)
+            and first.get("column") == second.get("column") == "daily_news_v2"):
+        duplicate = _edition_overlap(first, second)
+        if duplicate is not None:
+            return duplicate
     left_map = (left.platform or {}).get("global_map")
     right_map = (right.platform or {}).get("global_map")
     if isinstance(left_map, Mapping) or isinstance(right_map, Mapping):

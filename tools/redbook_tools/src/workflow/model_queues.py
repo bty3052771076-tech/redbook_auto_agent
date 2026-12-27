@@ -1,9 +1,7 @@
 """Bounded, independent queues for model work.
 
-LLM and image work use separate pools.  MiniMax Token Plan permits a larger
-LLM agent fan-out, while other providers retain the conservative two-request
-cap.  Image generation remains capped at two and publishing is handled by
-the caller's serial upload loop.
+LLM and image work use separate pools. Image generation remains capped at
+two and publishing is handled by the caller's serial upload loop.
 """
 
 from __future__ import annotations
@@ -54,10 +52,20 @@ class ModelWorkQueues:
         image_workers: int = 2,
         llm_provider: str | None = None,
         capacity=None,
+        managed_writer: dict | None = None,
     ) -> None:
         self.llm_provider = _normalize_provider(llm_provider)
         self.capacity = capacity
         llm_maximum = 5 if self.llm_provider == "minimax" else 2
+        # One candidate per process. Only the frozen, single local subscription
+        # can use a third shared lease; mixed/fallback routes stay conservative.
+        snapshot = managed_writer or {}
+        luna = (snapshot.get("adapter") == "ccswitch_responses" and snapshot.get("namespace") == "agent"
+                and snapshot.get("role") == "writer" and snapshot.get("upstream_model_id") == "gpt-6-luna"
+                and snapshot.get("network") == "local" and snapshot.get("billing") == "subscription"
+                and snapshot.get("auth_mode") == "none" and not snapshot.get("credential_ref")
+                and not snapshot.get("fallbacks"))
+        self.text_capacity = 3 if luna else llm_maximum
         self.llm_workers = _cap_workers(llm_workers, maximum=llm_maximum)
         self.image_workers = _cap_workers(image_workers, maximum=2)
         self.stop_event = Event()
@@ -84,7 +92,7 @@ class ModelWorkQueues:
         # aliases. Until every dispatch has explicit account identity, all text
         # invocations share the conservative group, including mixed providers.
         group = "text:shared-unclassified" if modality == "text" else "image:unknown"
-        limit = (5 if self.llm_provider == "minimax" else 2) if modality == "text" else 2
+        limit = self.text_capacity if modality == "text" else 2
         slot = (self.capacity.slot(group,modality=modality,limit=limit,stop_event=self.stop_event)
                 if self.capacity else nullcontext())
         with memory_slot(modality, limit=limit, stop_event=self.stop_event), slot:

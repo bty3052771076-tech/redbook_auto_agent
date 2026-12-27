@@ -19,8 +19,10 @@ def isolated_evaluation_test(monkeypatch, tmp_path):
     '调查尚处早期，最终结论与影响仍待后续信息明确。',
     '银行及支付信息未泄露这一限定，也意味着风险不能被扩大表述为支付资料外泄。',
     '需要进一步查看。',
+    '阻止第三批货物遭窃，降低了这批货物继续面临被盗风险的可能；警方尚未公布货物原始所有者。',
     '后续影响有待持续观察。',
     '这件事关系乘客权益，但还需要后续信息补充。',
+    '两颗卫星进入预定轨道意味着任务取得圆满成功；现有信息确认了入轨结果，但未说明卫星的具体服务能力。',
     '还不能据此判断乘客成本会下降。',
     '内部复核由谁负责是家属追责的关键，但不能据此认定风险处置足以阻止事件发生。',
     '对于关注执法合作范围的公众，具体会见对象仍未明晰，使这次访问的沟通边界难以从已公开信息中辨认。',
@@ -41,6 +43,7 @@ def isolated_evaluation_test(monkeypatch, tmp_path):
     '平民仍在逃离，当局应说明如何落实保护。',
     '法案保留基金例外，参议院应说明是否推进审议，避免把众议院通过误当成限制已经生效。',
     '居民为逃离暴力付出步行数日和被收费的代价，海地警方应说明如何落实保护平民的处置。',
+    '获释者结束了被关押状态，但报道没有说明具体人数，不能把总人数当作这类人员的数量。',
 ])
 def test_waiting_alone_cannot_replace_event_evaluation(comment):
     assert news._daily_news_comment_is_generic(comment)
@@ -48,6 +51,7 @@ def test_waiting_alone_cannot_replace_event_evaluation(comment):
 
 def test_concrete_judgment_can_preserve_necessary_uncertainty(monkeypatch):
     assert not news._daily_news_comment_is_generic(COMMENT)
+    assert not news._daily_news_comment_is_generic('商家未说明退款期限，消费者就无法提前安排退货和垫款。')
     result, calls, _ = run_candidate(monkeypatch, [draft(SHORT)])
     assert result.status == 'success'
     assert len(calls) == 1
@@ -214,6 +218,18 @@ def test_source_passage_keeps_late_reply_available_to_writer():
 def test_headline_preserves_uncertainty_about_the_action_it_states(title, expected, qualified_action):
     body = f'内容：\n总统称，无人机袭击{qualified_action}，调查已启动。'
     assert (news._daily_news_quality_issue(title, body) == 'headline_overclaim') == expected
+
+
+@pytest.mark.parametrize('title, rejected', [
+    ('特朗普称普京愿谈泽连斯基不愿', True),
+    ('特朗普称泽连斯基愿意谈判', True),
+    ('特朗普称泽连斯基拒绝谈判', True),
+    ('特朗普称普京愿谈泽连斯基态度未明', False),
+    ('特朗普称普京愿谈判', False),
+])
+def test_uncertain_consent_is_not_a_refusal(title, rejected):
+    body = '内容：\n特朗普称普京愿意谈判，但不确定乌克兰总统泽连斯基是否愿意。'
+    assert (news._daily_news_quality_issue(title, body) == 'headline_overclaim') == rejected
 
 
 def test_unannounced_visit_is_not_an_assertion_of_secrecy():

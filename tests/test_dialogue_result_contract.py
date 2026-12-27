@@ -188,6 +188,21 @@ def test_writeback_failure_never_erases_possible_side_effects(action, monkeypatc
     assert result['status'] == ('failed' if confirmed else 'uncertain')
 
 
+def test_wrapped_ccswitch_unavailable_is_not_retried(action, monkeypatch):
+    from src.images.ccswitch_images import CCSwitchImageError
+    from src.workflow import create_post
+    post = retained_post(action, news=True)
+
+    def unavailable(**kwargs):
+        raise RuntimeError('AI image required; provider=ccswitch failed') from CCSwitchImageError('CCSWITCH_HTTP_503')
+
+    monkeypatch.setattr(create_post, '_fetch_daily_news_related_images', unavailable)
+    result = action.execute('create_image', {'post_id': post.id})
+    assert result['error_code'] == result['error']['code'] == 'CCSWITCH_HTTP_503'
+    assert result['status'] == 'failed' and result['side_effect_state'] == 'not_started'
+    assert result['retryable'] is False
+
+
 @pytest.mark.parametrize('kind', ['typed', 'wrapped', 'legacy'])
 def test_minimax_policy_rejection_retains_code_without_retry(action, monkeypatch, kind):
     from src.workflow import create_post

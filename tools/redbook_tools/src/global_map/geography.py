@@ -56,6 +56,11 @@ _COUNTRY_LABEL_ANCHORS: dict[str, tuple[tuple[str, ...], float, float]] = {
     "Germany": (("germany", "德国"), 51.1657, 10.4515),
 }
 
+# Exact Chinese names only. Unlike the map resolver, do not accept a capital as a country.
+COUNTRY_NAMES_ZH = frozenset(
+    next(n for n in names if not n.isascii()) for names, _, _ in _COUNTRY_LABEL_ANCHORS.values()
+)
+
 
 def _normalise_text(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip().lower())

@@ -14,6 +14,28 @@ from test_capability_store import store
 ARTIFACTS=Path('E:/AI/codex/redbook_runtime/data/tmp/agent-controls-performance')
 
 
+def test_single_action_imports_do_not_boot_graph_or_mcp():
+    import subprocess
+    import sys
+
+    # The parent suite already imports both SDKs. Inspect a real fresh worker.
+    subprocess.run([sys.executable, "-c", """
+import sys
+sys.path[:0] = ['.', 'tools/redbook_tools']
+import backend.dialogue_tool_worker
+import src.workflow.create_post
+assert 'langgraph.graph' not in sys.modules and 'mcp' not in sys.modules
+from pathlib import Path
+from src.agent.mcp_manager import MCPManager
+assert 'mcp' not in sys.modules
+assert MCPManager(Path.cwd())._parameters().command
+assert 'mcp' in sys.modules
+from src.agent import AgentJob, editorial_agent, run_editorial_agent
+assert AgentJob is editorial_agent.AgentJob
+assert run_editorial_agent is editorial_agent.run_editorial_agent
+"""], cwd=Path(__file__).resolve().parents[1], check=True, timeout=60)
+
+
 def report(name,samples,**metadata):
     ordered=sorted(samples)
     result={**metadata,'samples':len(samples),'p50_ms':median(samples),

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import ssl
+from threading import Event
 import time
 from urllib.error import HTTPError, URLError
 
@@ -12,6 +13,39 @@ from src.news.daily_news import NewsItem
 
 
 NOW = datetime(2026, 11, 9, 10, tzinfo=timezone.utc)
+
+
+def test_digest_refills_free_slot_without_reordering_health(monkeypatch):
+    monkeypatch.setenv("AI_DIGEST_SEARCH_BACKFILL", "0")
+    sources = [AIDigestSource(str(i), "official", f"https://example.org/{i}", str(i), "rss",
+                              tier="official_stream") for i in range(3)]
+    third = Event()
+
+    def fetch(source):
+        if source is sources[0]:
+            assert third.wait(1), "fast worker waited for its slow neighbour"
+        if source is sources[2]:
+            third.set()
+        return []
+
+    _, meta = collect.collect_ai_digest_updates(sources=sources, fetch_source=fetch, now=NOW,
+        source_concurrency=2, batch_timeout_s=2, allow_social_backfill=False)
+    assert not meta["errors"]
+    assert [a["source_name"] for a in meta["source_health"]["attempts"]] == ["0", "1", "2"]
+
+
+def test_digest_slow_source_does_not_borrow_another_slot_deadline(monkeypatch):
+    monkeypatch.setenv("AI_DIGEST_SEARCH_BACKFILL", "0")
+    sources = [AIDigestSource(str(i), "official", f"https://example.org/{i}", str(i), "rss",
+                              tier="official_stream") for i in range(3)]
+
+    def fetch(source):
+        time.sleep(0.125 if source is sources[0] else 0.07)
+        return []
+
+    _, meta = collect.collect_ai_digest_updates(sources=sources, fetch_source=fetch, now=NOW,
+        source_concurrency=2, batch_timeout_s=0.1, allow_social_backfill=False)
+    assert [a["status"] for a in meta["source_health"]["attempts"]] == ["timeout", "empty", "empty"]
 
 
 def test_queued_digest_sources_receive_a_full_fetch_window(monkeypatch):

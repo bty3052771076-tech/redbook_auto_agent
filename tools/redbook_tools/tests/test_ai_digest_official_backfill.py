@@ -37,6 +37,37 @@ def test_search_need_includes_official_evidence(types, minimum, expected):
     ) is expected
 
 
+def test_forced_search_overlaps_officials_without_double_fetch(monkeypatch):
+    from threading import Barrier
+    overlap = Barrier(2, timeout=3)
+    calls = []
+    monkeypatch.setenv("AI_DIGEST_SEARCH_BACKFILL", "1")
+    monkeypatch.delenv("AI_DIGEST_RESEARCH_ITEMS_FILE", raising=False)
+
+    def search(**kwargs):
+        calls.append("search")
+        overlap.wait()
+        return [], {"errors": []}
+
+    def fetch(source):
+        calls.append(source.name)
+        if source.kind == "official":
+            overlap.wait()
+        return [update(source.kind)]
+
+    monkeypatch.setattr(collect, "fetch_ai_digest_search_backfill", search)
+    monkeypatch.setattr(collect, "fetch_ai_digest_prompt_topic_backfill", lambda **kwargs: ([], {}))
+    items, meta = collect.collect_ai_digest_updates(
+        sources=[AIDigestSource("vendor", "official", "https://openai.com/rss", "OpenAI"),
+                 AIDigestSource("papers", "aggregator", "https://arxiv.org/rss/cs.AI", "arXiv")],
+        fetch_source=fetch, source_concurrency=2, target_count=2, min_official_count=1,
+        force_search_backfill=True, performance_mode="speed", include_pool_items=True,
+        max_age_days=2, now=datetime(2026, 10, 12, 5, tzinfo=timezone.utc), persist_source_health=False)
+    assert sorted(calls) == ["papers", "search", "vendor"]
+    assert meta["search_backfill_used"] and meta["aggregator_backfill_used"]
+    assert meta["official_count"] == 1 and any(item.source_type == "official" for item in items)
+
+
 def test_full_aggregator_pool_cannot_skip_official_search(monkeypatch):
     monkeypatch.setenv("AI_DIGEST_SEARCH_BACKFILL", "1")
     monkeypatch.delenv("AI_DIGEST_RESEARCH_ITEMS_FILE", raising=False)

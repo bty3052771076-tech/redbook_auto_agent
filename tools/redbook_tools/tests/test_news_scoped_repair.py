@@ -58,6 +58,78 @@ def test_comment_only_patch_keeps_date_source_and_content():
     assert fixed["body"] == body.replace("过长评价。", "简洁评价。")
 
 
+def test_truncated_title_prefix():
+    from src.workflow.create_post import _is_source_title_cut
+    title = "理光宣布 GR IV 系列相机将在日"
+    assert _is_source_title_cut(title, title + "本涨价，涨幅超一成")
+    assert not _is_source_title_cut(title + "本涨价", title + "本涨价，涨幅超一成")
+    assert not _is_source_title_cut("理光将上调日本市场相机出货价格", title + "本涨价")
+    assert _is_source_title_cut("全球最小英文文本转语音", "“全球最小英文文本转语音 AI 模型”：示例发布")
+
+
+def test_verified_short_headline():
+    from src.workflow.create_post import _verified_short_headline, _daily_news_title_has_bad_language
+    from test_news_concise_length import draft, SHORT
+    original = "市交通局计划在中心城区试行周末公交夜间班次调整方案"
+    item = dict(draft(SHORT), title=original)
+    for bad in ("市交通局试行夜间公交", "市交通局计划撤销公交线路", "市交通局计划试行2条公交线路",
+                "市交通局未计划试行夜间公交", "某公司计划试行夜间公交", None):
+        assert not _verified_short_headline(dict(item, short_title=bad), original, "")
+    valid = "市交通局计划试行夜间公交"
+    assert _verified_short_headline(dict(item, short_title=valid), original, "") == valid
+    headline = "Gradium开源Phonon模型"
+    evidence = "内容：\nGradium开源了三款轻量级Phonon语音模型。"
+    assert not _daily_news_title_has_bad_language(headline, evidence=evidence)
+    assert _daily_news_title_has_bad_language(headline, evidence="另一家公司发布了英文模型。")
+    assert _daily_news_title_has_bad_language("Gradium Phonon语音模型", evidence=evidence)
+
+
+def test_overlong_content_with_missing_comment():
+    draft = {"body": "内容：\n" + "上海公交线路调整。" * 30 + "\n\n日期：2026-12-16\n\n来源：本地"}
+    def repair(**kw):
+        assert "required_fields" in kw["user_prompt"]
+        return {"content": "上海调整部分公交线路。", "comment": "乘客换乘时间缩短。"}
+    result = repair_draft(draft, "content_too_long", source_prompt="材料", generate_patch=repair)
+    assert result["body"] == "内容：\n上海调整部分公交线路。\n\n评价：\n乘客换乘时间缩短。\n\n日期：2026-12-16\n\n来源：本地"
+
+
+def test_approved_copy_not_rewritten():
+    draft = {"title": "上海调整部分公交班次", "body": "内容：\n旧正文。\n\n评价：\n原评价。"}
+    for field in ("comment", "title"):
+        with pytest.raises(ValueError, match="unauthorized"):
+            repair_draft(draft, "content_too_long", source_prompt="原文",
+                         generate_patch=lambda **_: {"content":"新正文。", field:"越权修改。"})
+
+
+def test_numeric_repair_requests_content_and_rejects_editorial_notes():
+    from src.workflow.create_post import _daily_news_body_has_prompt_leak
+    draft = {"title": "法院同意复审", "body": "内容：\n法院同意复审8300万美元诽谤判决。\n\n评价：\n原评价。"}
+    def repair(**kw):
+        assert '"required_fields": ["content"]' in kw['user_prompt']
+        return {"content": "法院同意复审诽谤判决。"}
+    result = repair_draft(draft, 'unsupported_numeric_claim', source_prompt='原文',
+                          numeric_clauses=['法院同意复审8300万美元诽谤判决'], generate_patch=repair)
+    assert result['body'].endswith('原评价。')
+    assert _daily_news_body_has_prompt_leak("判决金额报道未在此处列明。")
+    assert not _daily_news_body_has_prompt_leak("法院表示未公开当事人身份。")
+
+
+def test_title_repair_can_restore_only_missing_comment():
+    draft = {"title": "标题", "body": "内容：\n合格事实。\n\n日期：2026-12-16"}
+    patch = {"title": "新标题", "comment": "新评价。"}
+    fixed = repair_draft(draft, "generic_title", source_prompt="原文", generate_patch=lambda **_: patch)
+    assert fixed["body"] == "内容：\n合格事实。\n\n评价：\n新评价。\n\n日期：2026-12-16"
+    with pytest.raises(ValueError, match="unauthorized"):
+        repair_draft(fixed, "generic_title", source_prompt="原文", generate_patch=lambda **_: patch)
+
+
+def test_same_line_patch_cannot_leak_other_sections():
+    draft = {"body": "内容：\n原正文。\n\n评价：\n原评价。"}
+    fixed = repair_draft(draft, "content_too_long", source_prompt="原文",
+                         generate_patch=lambda **_: {"content": "完整的首句。次句。评价：另一条评价。"})
+    assert fixed["body"] == "内容：\n完整的首句。次句。\n\n评价：\n原评价。"
+
+
 def test_content_resummary_is_complete_not_sliced():
     fixed = repair_draft({"title":"标题","body":"内容：\n旧正文。\n\n评价：\n评价。"}, "content_too_long",
         source_prompt="原文", generate_patch=lambda **_: {"content":"完整的新总结。"})
@@ -76,10 +148,73 @@ def test_numeric_repair_keeps_escaped_section_boundaries_before_rendering(linebr
                                          "日期：2026-12-10", "来源：BBC"]
 
 
+def test_numeric_and_length_repair_together():
+    draft = {"title": "某地公交系统计划调整公交线路并新增一条跨区直达公交线路",
+             "body": "内容：\n" + "该市调整部分公交线路。" * 21 + "全年客流达300万人次。\n\n评价：\n原评价。"}
+    def fix(**kwargs):
+        assert "required_fields" in kwargs["user_prompt"]
+        return {"title": "该市调整跨区公交线路", "content": "该市调整部分公交线路。去年客流约300万人次。"}
+    result = repair_draft(draft, "unsupported_numeric_claim", numeric_clauses=["全年客流达300万人次"],
+                          source_prompt="材料", generate_patch=fix)
+    assert result["title"] == "该市调整跨区公交线路"
+    assert result["body"].endswith("去年客流约300万人次。\n\n评价：\n原评价。")
+    with pytest.raises(ValueError, match="unauthorized"):
+        repair_draft(draft, "unsupported_numeric_claim", source_prompt="材料",
+                     generate_patch=lambda **kw: dict(fix(**kw), comment="替换评价"))
+
+
+def test_numeric_fix_replaces_only_the_identified_non_lead_sentence():
+    draft = {"body": "内容：\n前领导人返回西班牙。他的政党在2022年支持组阁。协议涉及特赦。\n\n评价：\n原评价。"}
+    def repair(**kwargs):
+        assert "原始资料" in kwargs["user_prompt"] and "他的政党在2022年支持组阁。" in kwargs["user_prompt"]
+        return {"sentence": "他的政党在2023年支持组阁。"}
+    fixed = repair_draft(draft, "unsupported_numeric_claim", source_prompt="原始资料",
+                         numeric_clauses=["2022年支持组阁"], generate_patch=repair)
+    assert fixed["body"] == draft["body"].replace("2022", "2023")
+    for invalid in ("片段", "评价：改写。", "修正。新增。", "新内容。\n来源：伪造。"):
+        with pytest.raises(ValueError):
+            repair_draft(draft, "unsupported_numeric_claim", source_prompt="", numeric_clauses=["2022年"],
+                         generate_patch=lambda **_: {"sentence": invalid})
+
+
+def test_numeric_sentence_prompt_preserves_context_and_competing_evidence():
+    lines = ["报道标题", "背景。", "无关段落。", "当局公布了时间表。", "The bill will expire on 19 March.",
+             "但延期仍需表决。", "无关采访。", "另有公告。", "The vote is on 19 March.", "议会未确认出席人数。"]
+    draft = {"body": "内容：\n议会通过法案。法案于3月19日到期。\n\n评价：\n应公开表决进度。"}
+    prompts = []
+    def patch(**kwargs):
+        prompts.append(kwargs["user_prompt"])
+        return {"sentence": "法案将于3月19日到期。"}
+    result = repair_draft(draft, "unsupported_numeric_claim", source_prompt="核对状态",
+                          numeric_source="\n".join(lines), numeric_clauses=["法案于3月19日到期"], generate_patch=patch)
+    assert all(lines[i] in prompts[0] for i in (0, 3, 4, 5, 7, 8, 9))
+    assert "无关采访" not in prompts[0] and "核对状态" in prompts[0]
+    assert prompts[0].endswith('{"sentence":"修正后的一个完整中文句子。"}')
+    with pytest.raises(ValueError, match="invalid sentence repair"):
+        repair_draft(draft, "unsupported_numeric_claim", source_prompt="", numeric_clauses=["3月19日"],
+                     generate_patch=lambda **_: {"sentence": "修正后的一个完整中文句子。"})
+    assert result["body"] == draft["body"].replace("法案于", "法案将于")
+    repair_draft(draft, "unsupported_numeric_claim", source_prompt="核对状态",
+                 numeric_source="\n".join(lines).replace("19 March", "20 March"),
+                 numeric_clauses=["法案于3月19日到期"], generate_patch=patch)
+    assert "无关采访" in prompts[1] and "20 March" in prompts[1]
+
+
+@pytest.mark.parametrize("clauses", [["2022年"], ["支持"], ["2023年", "2024年"], ["未匹配"]])
+def test_numeric_repair_requires_whole_content_for_ambiguous_or_lead_edits(clauses):
+    draft = {"body": "内容：\n2022年开始。2023年支持。2024年支持。\n\n评价：\n原评价。"}
+    fixed = repair_draft(draft, "unsupported_numeric_claim", source_prompt="", numeric_clauses=clauses,
+                         generate_patch=lambda **_: {"content": "完整事件。补充背景。"})
+    assert fixed["body"] == "内容：\n完整事件。补充背景。\n\n评价：\n原评价。"
+
+
 def test_content_repair_can_refresh_image_grounding_in_the_same_call():
+    def repair(*, system_prompt, user_prompt):
+        assert "材料少可短写" in system_prompt and "须在150" not in system_prompt
+        return {"content": "新正文。", "image_event": "新场景"}
+
     draft = {"title":"标题", "body":"内容：\n旧正文。\n\n评价：\n评价。", "image_event":"旧场景"}
-    fixed = repair_draft(draft, "missing_lead_event", source_prompt="原文",
-                         generate_patch=lambda **_: {"content":"新正文。", "image_event":"新场景"})
+    fixed = repair_draft(draft, "missing_lead_event", source_prompt="原文", generate_patch=repair)
     assert fixed["body"] == draft["body"].replace("旧正文。", "新正文。")
     assert fixed["image_event"] == "新场景"
     with pytest.raises(ValueError, match="unauthorized"):

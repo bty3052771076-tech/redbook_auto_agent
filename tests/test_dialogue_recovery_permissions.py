@@ -196,9 +196,10 @@ def test_bound_answer_cannot_authorize_a_different_binding(recovery, changed):
     assert request_payload(runtime, request['id'])['replacement_binding'] == expected
 
 
-@pytest.mark.parametrize('created_before_answer', [False, True])
+@pytest.mark.parametrize('created_before_answer,tied', [(False, False), (True, False), (True, True)])
 def test_unbound_old_answer_cannot_use_failure_observed_after_answer(
-        recovery, created_before_answer):
+        recovery, created_before_answer, tied, monkeypatch):
+    from backend import dialogue_store as store_module
     runtime, original_post_id = recovery
     failure(runtime, original_post_id)
     goal = runtime.store.session(runtime.cid)['goal']
@@ -219,10 +220,14 @@ def test_unbound_old_answer_cannot_use_failure_observed_after_answer(
     goal = runtime.store.session(runtime.cid)['goal']
     goal['slots'][SLOT].update(post_id=None, version=goal['slots'][SLOT]['version'] + 1)
     runtime.store.transition(runtime.cid, goal=goal)
+    # Windows wall time can give both operations the same tick. Exercise both
+    # orderings explicitly instead of relying on PostgreSQL round-trip latency.
+    observed = request['updated_at'] + (0 if tied else 0.01)
+    monkeypatch.setattr(store_module, 'event_time', lambda: observed)
     action = (runtime.store.finish_action(action['id'], 'failed', {
         'ok': False, 'error_code': 'IMAGE_GENERATION_FAILED'}) if action else failure(runtime, post_id))
     assert (action['created_at'] <= request['updated_at']) is created_before_answer
-    assert action['updated_at'] > request['updated_at']
+    assert action['updated_at'] == observed
 
     assert runtime.replacement_requested(post_id) is False
     assert 'replacement_binding' not in request_payload(runtime, request['id'])

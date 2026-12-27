@@ -33,6 +33,30 @@ def permission_request(store, cid, execution='fixture-execution'):
         'allowed_decisions': ['allow', 'deny']}, key='permission:' + execution)
 
 
+def test_missing_worker_pauses_active_goal(host, monkeypatch):
+    service, store, cid = host
+    set_execution(store, cid, pid=10001, goal={'state': 'active', 'version': 1})
+    monkeypatch.setattr(dialogue, 'process_alive', lambda *a: False)
+    service.snapshot(cid)
+    state = service.snapshot(cid)
+    assert state['state'] == state['goal']['state'] == 'paused'
+    assert state['goal']['version'] == 2
+    assert not state['requests']
+
+
+def test_storage_failure_does_not_blame_credentials(host, monkeypatch):
+    service, store, cid = host
+    set_execution(store, cid, goal={'state': 'active', 'version': 3})
+    def fail(*args, **kwargs):
+        raise psycopg.errors.InsufficientPrivilege('could not seek to end of file')
+    monkeypatch.setattr(service, 'environment', fail)
+    service._drive(cid, 'fixture-execution')
+    state = service.snapshot(cid)
+    assert state['state'] == state['goal']['state'] == 'paused'
+    assert not state['requests']
+    assert 'PostgreSQL' in state['events'][-1]['payload']['text']
+
+
 def test_wrong_execution_control_cannot_change_state_requests_or_permissions(host):
     service, store, cid = host
     set_execution(store, cid, permissions={'generate_news': {'remaining': 1}})

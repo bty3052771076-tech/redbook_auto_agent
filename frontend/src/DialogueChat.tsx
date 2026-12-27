@@ -240,7 +240,8 @@ function RequestCard({ request, subject, onDecision, onCapabilities, onModels }:
   const validCount = Number.isInteger(count) && count >= 1 && count <= 20;
   const args = request.arguments;
   const diag = request.diagnostics;
-  const columnNames: Record<string, string> = {daily_news: "每日新闻", daily_wow: "每日我去", ai_digest: "每日 AI 讯息", ai_wool: "AI 福利", global_map: "全球事件关注图"};
+  const columnNames: Record<string, string> = {daily_news: "每日新闻", daily_wow: "每日我去", ai_digest: "每日 AI 讯息", ai_wool: "AI 福利", global_map: "全球事件关注图",
+    daily_news_v2: "每日新闻 v2", ai_digest_v2: "每日 AI 讯息 v2"};
   const kindNames: Record<string, string> = {approval: "等待授权", question: "待回答", input: "待回答", error: "执行受阻", configuration: "待检查配置", capability: "需要能力"};
   const isApproval = allowed.has("approve_once") || allowed.has("approve_session");
   const canReconfigureModel = !isApproval && Boolean(diag?.can_reconfigure_model);

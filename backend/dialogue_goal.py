@@ -1,10 +1,23 @@
 """Evidence-based, conversation-scoped goal accounting."""
 
+import sys
 import time
 from uuid import uuid4
 
 GENERATION = {"generate_news", "generate_digest"}
 STAGES = {"local": "本地生成", "reviewed": "审查通过", "saved": "平台草稿已确认"}
+
+
+def event_time() -> float:
+    """Keep sub-tick ordering across processes on Windows with coarse wall time."""
+    if sys.platform == 'win32' and time.get_clock_info('time').resolution >= 0.001:
+        from ctypes import byref, c_uint64, windll
+
+        stamp = c_uint64()
+        windll.kernel32.GetSystemTimePreciseAsFileTime(byref(stamp))
+        # FILETIME uses 100 ns intervals from 1601; the database stores Unix seconds.
+        return (stamp.value - 116444736000000000) / 10_000_000
+    return time.time()
 
 
 def delivery_goal(delivery, text, message_id, *, previous=None, day=None, permissions=None):
@@ -17,7 +30,7 @@ def delivery_goal(delivery, text, message_id, *, previous=None, day=None, permis
     reqs = explicit_requirements(text)
     goal = {'id': uuid4().hex, 'version': (previous or {}).get('version', 0) + 1,
             'state': 'active', 'objective': text, 'source_message_id': message_id,
-            'started_at': time.time(), 'turns': 0, 'max_turns': 50, 'auto': True,
+            'started_at': event_time(), 'turns': 0, 'max_turns': 50, 'auto': True,
             'stage': 'saved' if delivery.get('save') else 'local', 'target': sum(targets.values()),
             'delivery': {'targets': dict(targets), 'save': bool(delivery.get('save'))},
             'batch_date': day or batch_date(), 'authorized': permissions or {}, 'stalled': 0}
@@ -96,15 +109,27 @@ def merge_supplemental_goal(goal, text, message_id, *, extra_request=None):
     return updated, True
 
 
-def settle_delivery(goal, inventory, actions):
-    from .dialogue_batch import verify_daily_delivery, is_quality_only_topic
+def correct_topic_requirements(goal):
+    """Repair legacy soft-preference matches without discarding explicit requirements."""
+    from .dialogue_batch import explicit_requirements, is_quality_only_topic
+    if not goal.get('requirements'):
+        return goal
+    text = goal.get('objective', '')
+    explicit = {req['topic'] for req in explicit_requirements(text)}
     corrections = [req for req in goal.get('requirements', [])
-                   if req.get('kind') == 'topic' and is_quality_only_topic(str(req.get('topic') or ''))]
+                   if req.get('kind') == 'topic' and (is_quality_only_topic(str(req.get('topic') or ''))
+                       or (req.get('topic') and req['topic'] not in explicit and '具有' + req['topic'] in text))]
     if corrections:
         # Keep the original request and correction evidence; normal draft review still applies.
         goal = {**goal, 'requirements': [req for req in goal['requirements'] if req not in corrections],
                 'requirement_corrections': [*goal.get('requirement_corrections', []),
                     {'reason': 'quality_condition_not_topic', 'requirements': corrections}]}
+    return goal
+
+
+def settle_delivery(goal, inventory, actions):
+    from .dialogue_batch import verify_daily_delivery
+    goal = correct_topic_requirements(goal)
     empty_cols = []
     if goal.get('slots'):
         for col in goal['delivery']['targets']:
@@ -127,7 +152,7 @@ def settle_delivery(goal, inventory, actions):
                'progress_signature': signature,
                'state': 'completed' if complete else 'blocked' if stalled >= 3 else 'active', 'reason': report}
     if complete:
-        updated['ended_at'] = time.time()
+        updated['ended_at'] = event_time()
     return updated
 
 
@@ -195,7 +220,7 @@ def settle_goal(goal, actions):
     stage = goal["stage"]
     if stage in counts and counts[stage] >= goal["target"]:
         state, reason = "completed", "已核对目标所需的交付记录。"
-        goal = {**goal, "ended_at": time.time()}
+        goal = {**goal, "ended_at": event_time()}
     elif turns >= goal["max_turns"]:
         state, reason = "blocked", "已到轮次上限，现有产物保留。可调整上限后恢复。"
     elif progress <= goal.get("progress", 0):

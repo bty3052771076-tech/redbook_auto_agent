@@ -98,7 +98,7 @@ def test_normalization_retains_complete_overlong_single_sentence_for_resummary()
     assert "…" not in result
 
 
-def run_candidate(monkeypatch, drafts, *, column="daily_news", auto_image_enabled=False):
+def run_candidate(monkeypatch, drafts, *, column="daily_news", auto_image_enabled=False, managed=False):
     calls = []
     saved = []
     progress = []
@@ -107,11 +107,13 @@ def run_candidate(monkeypatch, drafts, *, column="daily_news", auto_image_enable
         calls.append(kwargs)
         return deepcopy(drafts[min(len(calls) - 1, len(drafts) - 1)])
 
-    monkeypatch.setattr(w, "generate_draft", generate)
+    monkeypatch.setattr(w, "generate_json" if managed else "generate_draft", generate)
     monkeypatch.setattr(w, "save_post", lambda post: saved.append(post))
     monkeypatch.setattr(w, "save_revision", lambda revision: None)
     picked = source()
     queue = w.ModelWorkQueues(llm_workers=1, image_workers=1)
+    if managed:
+        queue.pipeline_version = "staged_v2"
     try:
         result = w._prepare_daily_news_candidate(
             candidate_index=1, picked=picked, cfgs=[LLMConfig("fake", "test", provider="fake")],
@@ -120,6 +122,7 @@ def run_candidate(monkeypatch, drafts, *, column="daily_news", auto_image_enable
             single_material_mode=False, base_meta={},
             progress_callback=lambda stage, status, details: progress.append((stage, status, details)),
             model_queues=queue, post_quality_callback=None, prepared=(picked, {}, {}, picked), column=column,
+            managed_writer=managed,
         )
     finally:
         queue.close()
@@ -129,6 +132,120 @@ def run_candidate(monkeypatch, drafts, *, column="daily_news", auto_image_enable
 def draft(content, comment=COMMENT, **extras):
     return {"title": "市交通局调整周末夜间公交班次", "body": article(content, comment),
             "topics": ["每日新闻"], **extras}
+
+
+@pytest.mark.parametrize("overlong", [False, True])
+def test_managed_writer_uses_short_fields_and_rechecks_patches(monkeypatch, overlong):
+    drawing = "市交通局以无字公交车图标和夜间时钟展示公交班次调整方案。"
+    fields = dict(title="市交通局调整周末夜间公交班次", content=LONG if overlong else SHORT,
+                  comment=COMMENT, topics=["公交"], drawing=drawing)
+    changed = SHORT.replace("公布", "公布了")
+    result, calls, _ = run_candidate(monkeypatch, [fields, {"content": changed, "image_event": drawing}], managed=True)
+    assert result.status == "success", (result.reason, result.error, calls[-1]["user_prompt"][-200:])
+    assert len(calls) == (2 if overlong else 1)
+    assert json.loads(calls[0]["user_prompt"])["原文"] == LONG
+    assert (changed if overlong else SHORT) in result.post.body
+    assert "2026-10-03" in result.post.body and "来源：市交通局" in result.post.body
+    if overlong:
+        assert "image_event_audit" not in calls[1]["user_prompt"]
+        assert calls[1]["user_prompt"].count(drawing) == 1
+        assert result.draft["image_event"].startswith(changed.split("。")[0] + "。")
+
+
+@pytest.mark.parametrize("extra", [{}, {"content": SHORT}, {"comment": COMMENT}, {"image_event": "换图"}])
+def test_incomplete_managed_title_is_repaired_without_rewriting_body(monkeypatch, extra):
+    drawing = "市交通局以无字公交车图标和夜间时钟展示公交班次调整方案。"
+    fields = dict(title="市交通局称公交班次调整未必", content=SHORT, comment=COMMENT,
+                  topics=["公交"], drawing=drawing)
+    patch = {"title": "市交通局调整周末夜间公交班次", **extra}
+    result, requests, _ = run_candidate(monkeypatch, [fields, patch], managed=True)
+    assert len(requests) == 2 and "incomplete_title" in requests[-1]["user_prompt"]
+    if extra:
+        assert result.status != "success"
+    else:
+        assert result.status == "success" and result.post.title == patch["title"]
+        assert SHORT in result.post.body and COMMENT in result.post.body
+        assert result.draft["image_event"].endswith(drawing)
+
+
+def test_managed_writer_does_not_use_the_injected_lead_to_prove_drawing(monkeypatch):
+    fields = dict(title="市交通局调整周末夜间公交班次", content=SHORT, comment=COMMENT,
+                  topics=["公交"], drawing="一艘邮轮缓缓离港，不画夜间公交。")
+    result, calls, _ = run_candidate(monkeypatch, [fields, {"image_event": "夜间公交车停在换乘站。"}], managed=True)
+    assert result.status == "success" and len(calls) == 2
+    assert json.loads(calls[1]["user_prompt"])["reason"] == "missing_drawn_subject"
+    assert "邮轮" not in result.draft["image_event"]
+    assert "夜间公交车" in result.draft["image_event"]
+
+
+def test_managed_scene_respects_scope():
+    news = "首都地区部署警员加强安保。"
+    drawing = "参议院大楼外，警员在路口看守隔离栏。"
+    assert w._managed_drawing(drawing, news) == "无明显地标的街道，警员在路口看守隔离栏。"
+    assert w._managed_drawing(drawing, "参议院大楼正在修缮。") == drawing
+    facts = "被告承认在假期中袭击并勒住妻子。法院将在下月量刑。"
+    assert "审判庭" in w._managed_drawing("法庭内放着合拢的卷宗。", facts)
+    assert "法庭" not in w._managed_drawing("卷宗放在法院旁听席。", facts)
+    safe = w._managed_drawing("一名男子将手按在他人颈部。", facts)
+    assert "卷宗" in safe and "颈部" not in safe
+    assert w._managed_drawing("工人搬运材料。", facts) == "工人搬运材料。"
+
+
+def test_managed_story_guardrails():
+    fields = dict(title="炮火击中联和哨", content="炮火击中当地的联合国观察员部队阵地。",
+                  comment=COMMENT, drawing="远处有山脊。")
+    assert w._managed_news_draft(fields, source())["title"] == "炮火击中联合国观察员部队阵地"
+    assert w._managed_news_draft(dict(fields, title="联和街恢复公交服务"), source())["title"] == "联和街恢复公交服务"
+    assert not w._daily_news_comment_issue(COMMENT, SHORT)
+    repeat = DETAILS[1].replace("表示", "介绍").replace("新增", "新开")
+    assert w._daily_news_comment_issue(repeat, SHORT) == "comment_generic"
+
+
+def test_managed_writer_keeps_provenance_and_scene_review():
+    item = source()
+    fields = dict(title="市交通局调整周末夜间公交班次", content=SHORT, comment=COMMENT,
+                  topics=["公交"], drawing="市交通局以无字公交车图标和夜间时钟表示计划调整班次。",
+                  date="2040-01-01", source="无关网站", body="错误正文")
+    request = w._managed_news_request(item, "公交", "司机权益")
+    assert "司机权益" in request["system_prompt"]
+    material = json.loads(request["user_prompt"])
+    assert material["原文"] == item.content and material["信源时间"] == item.seendate
+    assert "原定" in request["system_prompt"] and "使用动作" in request["system_prompt"]
+    result = w._managed_news_draft(fields, item)
+    with pytest.raises(ValueError):
+        w._managed_news_draft(dict(fields, content='{"body":"text"}'), item)
+    assert "换乘" in w._managed_news_draft(dict(fields, content=SHORT.replace("。", "。\n")), item)["body"]
+    assert result["body"] == article(SHORT)
+    assert result["image_event"] == LEAD + LEAD[:-1] + w.NEWS_DRAWING_MARKER + fields["drawing"]
+    for bad in [dict(content=None), dict(content={}), dict(comment="评论\n来源：错误"),
+                dict(drawing=""), dict(title="标题：错误")]:
+        with pytest.raises(ValueError):
+            w._managed_news_draft({**fields, **bad}, item)
+    audit = {}
+    wrong = w._managed_news_draft(dict(fields, drawing="两国领导人握手签署协议。"), item)
+    w._normalize_daily_news_image_event(wrong["image_event"], picked=item, title=wrong["title"],
+                                        body=wrong["body"], prompt_norm="", audit=audit)
+    assert not audit["accepted"]
+
+
+@pytest.mark.parametrize("report,drawing,expected", [
+    ("一名官员称，双方代表签订协议。", "已签署的协议文件放在桌上。", True),
+    ("一名官员称，双方代表签订协议。", "概念示意，一名官员向旁人展示协议文件。", False),
+    ("双方代表签订协议。", "一位发言人向旁人展示协议文件。", False),
+    ("双方代表会面，尚未达成协议。", "双方代表握手。", False),
+    ("双方代表会面，计划签订协议。", "双方代表在文件上签字。", False),
+    ("双方代表下个月将签约。", "双方代表签署协议。", False),
+    ("双方代表已签订协议。", "双方代表签署协议，不画握手。", True),
+    ("双方代表会面并握手。", "双方代表握手并签字。", False),
+    ("双方代表会面并握手。", "双方代表握手。", True),
+])
+def test_drawing_actions_need_independent_support(report, drawing, expected):
+    row = w._managed_news_draft(dict(title="双方代表会面", content=report, comment=COMMENT,
+                                     drawing=drawing), source())
+    audit = {}
+    w._normalize_daily_news_image_event(row["image_event"], picked=source(), title=row["title"],
+                                        body=row["body"], prompt_norm="", audit=audit)
+    assert audit["accepted"] is expected, audit
 
 
 def test_long_initial_copy_is_resummarized_once_and_retains_core_facts(monkeypatch):

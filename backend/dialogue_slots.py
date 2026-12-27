@@ -1,5 +1,7 @@
 """Delivery accounting helpers; callers hold the PostgreSQL session row lock."""
 
+from .dialogue_batch import is_managed
+
 GENERATION = {'generate_news', 'generate_digest'}
 LOCAL_WRITES = {'create_image', 'revise_draft', 'review_draft'}
 WRITES = GENERATION | LOCAL_WRITES | {'save_draft'}
@@ -20,6 +22,18 @@ def generation_used(goal, column):
     keys = {key for key, bucket in goal.get('reservations', {}).items()
             if bucket.partition(':')[0] in GENERATION and bucket.partition(':')[2] == column}
     return max(len(keys), goal.get('generation_attempts', {}).get(column, 0))
+
+
+def generation_available(goal, column):
+    target = goal['delivery']['targets'].get(column, 0)
+    # Managed generation is bounded by vacant slots, not failed calls.
+    if is_managed(goal.get('objective', '')):
+        return target > 0
+    return generation_used(goal, column) < 2 * target
+
+
+def replacement_available(goal, slot):
+    return is_managed(goal.get('objective', '')) or slot.get('replacements_used', 0) < 2
 
 
 def _effective_bucket_usage(goal, tool, bucket):
@@ -55,7 +69,7 @@ def scope_reason(goal, tool, bucket, *, limit=None):
         target = goal.get('delivery', {}).get('targets', {}).get(identity, 0)
         if not target or not any(s['column'] == identity for s in slots):
             return 'POST_OUT_OF_SCOPE'
-        if generation_used(goal, identity) >= 2 * target:
+        if not generation_available(goal, identity):
             return 'ATTEMPT_BUDGET_EXHAUSTED'
         if identity == 'ai_wool' and all(s.get('state') == 'no_qualified_items' for s in slots if s['column'] == identity):
             return 'NO_QUALIFIED_ITEMS_CONFIRMED'

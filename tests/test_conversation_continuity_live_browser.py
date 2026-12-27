@@ -664,8 +664,9 @@ def _summary(samples):
 
 def _legacy_baseline(live):
     checkout = live.current.root / "legacy-source"
+    # Restoring os.environ on Windows can drop empty Git values from the inherited environment.
     archive = subprocess.run(["git", "archive", "--format=zip", BASE_COMMIT], cwd=ROOT,
-                             capture_output=True, check=True)
+                             env=os.environ.copy(), capture_output=True, check=True)
     with zipfile.ZipFile(io.BytesIO(archive.stdout)) as bundle:
         assert all((checkout / item.filename).resolve().is_relative_to(checkout.resolve()) for item in bundle.infolist())
         bundle.extractall(checkout)

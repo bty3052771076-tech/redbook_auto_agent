@@ -284,9 +284,11 @@ def _body_snippet_for_prompt(body: str, *, limit: int = 180) -> str:
     return _clip_text(" ".join(kept), limit=limit)
 
 
-NEWS_IMAGE_PROMPT_VERSION = "2026-12-10-single-scene-v10"
-MINIMAX_NEWS_IMAGE_PROMPT_VERSION = "2026-12-10-wordless-scene-v8"
+NEWS_IMAGE_PROMPT_VERSION = "2026-12-16-single-scene-v12"
+MINIMAX_NEWS_IMAGE_PROMPT_VERSION = "2026-12-16-wordless-scene-v9"
 NEWS_DRAWING_MARKER = "的概念示意，绘制："
+_MARKET_EVENT = re.compile(r"市值|股价|投资组合|股市|行情|指数(?:上涨|下跌|回落|收盘)|资产(?:缩水|涨跌)")
+_MARKET_PICTURE = "只用主体实物的位置或状态表达变化。禁止行情曲线、柱状图、坐标轴，不添加其他资产或它们的涨跌。"
 
 
 def clean_news_image_event(value: str) -> str:
@@ -358,6 +360,8 @@ def _build_minimax_news_image_prompt(
     scene = re.sub(r"^(?:\d{4}年)?\d{1,2}月\d{1,2}(?:日|号)[，,]\s*", "", scene)
     scene = re.sub(r"(?:画面无|不出现|不含)(?:任何)?(?:文字|字母|数字|标志|水印)(?:[、与或和]*(?:文字|字母|数字|标志|水印))*", "纯色无纹理", scene)
     scene = scene.strip(" ，,；;。.")
+    if _MARKET_EVENT.search(title + _news_image_fact_context(body)):
+        scene += "。" + _MARKET_PICTURE
     if repair_hint:
         scene += f"。{repair_hint}"
     return (
@@ -372,16 +376,22 @@ def _build_aliyun_image_prompt(
     *, title: str, body: str, topics: list[str], prompt_hint: str, repair_hint: str = ""
 ) -> str:
     """Render the writer's scene; the full post remains the vision review input."""
+    scene = _news_visual_scene(title=title, body=body, prompt_hint=prompt_hint)
+    if "的概念示意，采用非写实新闻插画" in scene:
+        # A fallback can include the full lead. Financial figures are evidence, not labels to draw.
+        scene = re.sub(r"\d[\d,]*(?:\.\d+)?\s*(?:万亿|[万亿])?\s*(?:[港美欧日澳加]?元|英镑|人民币|[%％])", "相应数值", scene)
     lines = [
-        _news_visual_scene(title=title, body=body, prompt_hint=prompt_hint),
+        scene,
         "竖版3:4，彩色平面编辑示意插画。只呈现上述一个地点、同一时刻的主体动作和状态，背景简洁。",
         "单幅画面铺满画布，不分栏、不留文字区域。",
         "角色、地点与状态以已证实事实为准；声明或计划仅表现表达或讨论，不画成已实施结果。",
         "分开发言只呈现一方，不画同场对峙；议案按已证实的提交、审议或表决结果绘制，未生效不画禁令符号。",
         "未经证实的指控不画成事实；疑似事件只画已确认的回应，不画命中、准星或现场复现。未知外貌与环境用概括示意。",
-        "场景未指定人物就不画人。只有场景点名的公众人物可画可辨识面孔。衣物及所有物体表面纯色留白，画面无文字或标识。",
+        "场景未指定人物就不画人。只有场景点名的公众人物可画可辨识面孔。衣物及所有物体表面纯色留白，画面无文字或标识，不画数字、字母或其他产品角色。",
         "使用干净平涂色块和清晰轮廓。仅画场景已列出的必要人物、物件与环境。",
     ]
+    if _MARKET_EVENT.search(title + _news_image_fact_context(body)):
+        lines.append(_MARKET_PICTURE)
     if repair_hint:
         lines.append(f"局部修正：{repair_hint}")
     # Provider length validation must reject excessive input, never silently

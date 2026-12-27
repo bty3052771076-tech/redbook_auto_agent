@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import json
+import hashlib
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Iterable
 import urllib.parse
+
+from pydantic_core import from_json
 
 TRACKING_QUERY_NAMES = {
     "fbclid",
@@ -85,31 +88,44 @@ def _news_urls_from_post_data(data: dict[str, Any]) -> Iterable[str]:
     return urls
 
 
-def collect_used_news_url_keys(*, data_root: Path | str = Path("data")) -> set[str]:
+def collect_used_news_url_keys(*, data_root: Path | str = Path("data"), file_versions: dict | None = None) -> set[str]:
+    """Optionally share this scan with the immediately following event check only."""
+    if file_versions is not None:
+        file_versions.clear()
     posts_root = Path(data_root) / "posts"
-    if not posts_root.exists():
+    try:
+        names = os.listdir(posts_root)
+    except FileNotFoundError:
         return set()
 
     cache_file = Path(data_root) / 'cache' / 'news-history-v1.json'
     try:
-        cached = json.loads(cache_file.read_text(encoding='utf-8'))
+        cached = from_json(cache_file.read_bytes())
         if not isinstance(cached, dict):
             cached = {}
     except (OSError, ValueError):
         cached = {}
     entries = {}
     keys: set[str] = set()
-    for post_file in posts_root.glob("*/post.json"):
+    recent = time.time_ns() - 2_000_000_000
+    for name in names:
+        post_file = posts_root / name / "post.json"
         try:
             stamp = post_file.stat()
-            version = [stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_size]
-            old = cached.get(post_file.parent.name)
+            version = [stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_size, stamp.st_ino]
+            # Rapid in-place edits on Windows can have identical metadata.
+            raw = post_file.read_bytes() if stamp.st_mtime_ns >= recent else None
+            if raw is not None:
+                version.append(hashlib.blake2s(raw, digest_size=16).hexdigest())
+            if file_versions is not None:
+                file_versions[post_file] = version
+            old = cached.get(name)
             if (isinstance(old, dict) and old.get('version') == version
                     and isinstance(old.get('keys'), list) and all(isinstance(k, str) for k in old['keys'])):
-                entries[post_file.parent.name] = old
+                entries[name] = old
                 keys.update(old['keys'])
                 continue
-            data = json.loads(post_file.read_text(encoding="utf-8"))
+            data = from_json(raw if raw is not None else post_file.read_bytes())
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
@@ -129,7 +145,7 @@ def collect_used_news_url_keys(*, data_root: Path | str = Path("data")) -> set[s
                 key = normalize_news_url_key(url)
                 if key:
                     record_keys.add(key)
-        entries[post_file.parent.name] = {'version': version, 'keys': sorted(record_keys)}
+        entries[name] = {'version': version, 'keys': sorted(record_keys)}
         keys.update(record_keys)
     if entries != cached:
         # Atomic replacement is sufficient: each caller validates every file version.

@@ -276,6 +276,116 @@ def _prefetch_managed_articles(picks, progress, remaining):
             and not _daily_news_context_is_incomplete(item) and not _daily_news_source_is_multi_story(item)}
 
 
+def _old_event_lead(text, today):
+    """Skip clear recaps in the fast lane, not fresh updates with older background."""
+    # Preserve spaces elsewhere; some feeds write dates as "12 月 17 日".
+    text = re.sub(r'(?<=\d)\s+(?=[年月日号])|(?<=[年月])\s+(?=\d)', '', text)
+    # An aside such as "时至今日" or "今天未必" is not a new event.
+    if re.search(r'(?:^|[。！？\s])刚刚[，,]|(?<!至)(?:今日|今天|昨日|昨天|近日|今晨|昨晚)'
+                 r'(?!未必|看来|仍|依然)[^。！？；\n]{0,28}'
+                 r'(?:宣布|发布|确认|披露|通报|回应|获悉|通过|公布|恢复|生效|发生|启动|签署|抵达|举行|完成|落地)', text):
+        return False
+    yesterday = today - timedelta(days=1)
+    if re.search(rf'(?<![月\d])(?:{today.day}|{yesterday.day})日[，,]', text):
+        return False
+    old_lead = False
+    relative = {'去年': -1, '前年': -2, '明年': 1}
+    for stamp in re.finditer(r'(?<!\d)(?:(\d{4}年|去年|前年|明年))?(\d{1,2})月(\d{1,2})[日号]', text):
+        year, month, day = stamp.groups()
+        try:
+            base_year = int(year[:-1]) if year and year[0].isdigit() else today.year + relative.get(year, 0)
+            when = date(base_year, int(month), int(day))
+        except ValueError:
+            continue
+        if not year and today.month == 1 and when.month == 12:
+            when = when.replace(year=today.year - 1)
+        if yesterday <= when <= today:
+            return False
+        # A future hearing or closing date cannot make an old report fresh.
+        if when < yesterday and stamp.start() < 240:
+            old_lead = True
+    return old_lead
+
+
+def _decision_update_due(text, now):
+    """Flag a same-day preview for ranking, never infer that the vote took place."""
+    if not text or not re.search(r"投票|表决|宣判|裁决", text):
+        return False
+    compact = re.sub(r"\s+", "", text)
+    if re.search(r"(?:已经?|正式)(?:开始投票|开始表决|宣判|作出裁决|宣布延期|推迟|取消)|"
+                 r"(?:投票|表决)(?:结果显示|已经?结束)|(?:以|获得)\d+票.{0,12}(?:通过|否决)", compact):
+        return False
+    stamp = rf"(?:(?:{now.year}年)?(?:0?{now.month}月)?0?{now.day}日|今日|今天)"
+    for m in re.finditer(rf"(?:定于|将于|计划于|预计于)(?:北京时间)?{stamp}([01]?\d|2[0-3])"
+                         r"(?:[时点](?:([0-5]?\d)分|(?!\d))|[：:]([0-5]\d))"
+                         r"[^。；，\n]{0,16}(?:投票|表决|宣判|裁决)", compact):
+        if "当地时间" not in compact[max(0, m.start()-24):m.start()] and (
+                int(m[1]), int(m[2] or m[3] or 0)) <= (now.hour, now.minute):
+            return True
+    return False
+
+
+def _quick_news_sources(now, used, remaining, progress):
+    """Prefetch dated originals from the edition feeds; never turn a teaser into evidence."""
+    from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import zip_longest
+    from urllib.parse import urlsplit
+    from backend import edition_sources as feeds
+    from backend.editions import MAJOR
+    from src.news.daily_news import NewsItem
+    from src.news.history import normalize_news_url_key
+    from src.workflow.create_post import (_daily_news_context_is_incomplete, _daily_news_source_is_multi_story,
+                                          _focus_daily_news_item, _source_lookup_enabled)
+    if not _source_lookup_enabled():
+        return {}
+    groups = defaultdict(list)
+    seen = set()
+    for row in feeds.news_feed(now):
+        title = re.sub(r'\W', '', row['title']).casefold()
+        if (row['date'][:10] != now.date().isoformat() or not title or title in seen
+                or normalize_news_url_key(row['url']) in used
+                or feeds.OPINION.search(row['title'])
+                or re.search(r'使用指南|早报|点1氪|合集|汇总|盘点|导购|广告|优惠|传闻|网传|曝料|爆料|曝.{1,6}将', row['title'])):
+            continue
+        seen.add(title)
+        groups[row['source']].append(row)
+    # Round-robin by feed before requesting pages. Avoid starving smaller outlets.
+    for source, group in groups.items():
+        group.sort(key=lambda r: (not MAJOR.search(r['title']), len(r.get('evidence', '')) < 600))
+        if source in ('中国新闻网', '新华社'):
+            sections = defaultdict(list)
+            for item in group:
+                sections[item['category']].append(item)
+            groups[source] = [r for row in zip_longest(*sections.values()) for r in row if r]
+    rows = [r for batch in zip_longest(*groups.values()) for r in batch if r][:max(18, remaining * 4)]
+    progress('优先检索', 'in_progress', {'candidates': len(rows)})
+
+    def read(row):
+        start = time.monotonic()
+        # v1 needs more than the short excerpt accepted by the v2 newspaper.
+        excerpt = row.get('evidence') or ''
+        if 125 <= len(excerpt) < 600 and row['source'] in ('IT之家', '钛媒体'):
+            row = {**row, 'evidence': ''}
+        content = feeds.article(row)
+        if len(content) < 600 or _old_event_lead(content, now.date()):
+            return None
+        item = NewsItem(title=row['title'], url=row['url'], source=row['source'], content=content,
+                        seendate=row['date'], domain=urlsplit(row['url']).hostname, provider='edition_feed')
+        item, focus = _focus_daily_news_item(item)
+        if len(item.content or '') < 600 or _daily_news_context_is_incomplete(item) or _daily_news_source_is_multi_story(item):
+            return None
+        lookup = dict(ok=True, needed=True, chars=len(item.content), url=item.url,
+                      method='publisher_feed' if row.get('evidence') else 'publisher_article',
+                      elapsed_seconds=round(time.monotonic() - start, 3))
+        return item, {'source_lookup': lookup}, focus
+
+    with ThreadPoolExecutor(8) as pool:
+        articles = {a[0].url: a for a in pool.map(read, rows) if a}
+    progress('优先检索', 'success', {'originals': len(articles)})
+    return articles
+
+
 def _news_search(arguments, context, env):
     from src.news.daily_news import fetch_daily_news_candidates, filter_recent_news_items, _limit_single_domain, _relevance_score
     from src.news.history import collect_used_news_url_keys, filter_used_news_items
@@ -288,28 +398,47 @@ def _news_search(arguments, context, env):
         return sum(score(item) > 0 for item in recent)
     # Category feeds ignore query terms; a full raw pool is not a topic match.
     registry = Path(os.getenv("NEWS_SOURCE_REGISTRY") or DEFAULT_REGISTRY_PATH)
-    items, metadata = fetch_daily_news_candidates(query, max_records=60,
-        search_days=days, expand_query_variants=False, exhaustive_sources=limit >= 10,
-        _unified_sources=True if limit >= 10 and not os.getenv("UNIFIED_NEWS_SOURCES") and registry.is_file() else None,
-        persist_source_health=False, minimum_qualified_records=1 if query else None,
-        qualified_count_callback=qualified_count if query else None,
-        progress_callback=lambda stage, status, detail: _progress(env, stage=stage, status=status, detail=detail))
+    used = set(collect_used_news_url_keys()).union(context.get('tried_news_urls', ()))
+    remaining = context.get('news_remaining', limit)
+    progress = lambda stage, status, detail: _progress(env, stage=stage, status=status, detail=detail)
+    articles = {}
+    default = Path(__file__).resolve().parents[1] / 'tools/redbook_tools/config/news_sources.json'
+    if (context.get('broad_news') and context.get('managed_news') and context.get('execution_id')
+            and not query and days == 1 and limit >= 10 and remaining and not context.get('tried_news_urls')
+            and registry.is_file() and default.is_file() and registry.read_bytes() == default.read_bytes()
+            and not os.getenv('UNIFIED_NEWS_SOURCES')):
+        now = datetime.now(_now(context).tzinfo)
+        if now.date() == _now(context).date():
+            articles = _quick_news_sources(now, used, remaining, progress)
+    items = [entry[0] for entry in articles.values()]
+    metadata = {'publisher_originals': len(items)}
+    if len(items) < remaining + min(remaining, 4) or len({i.source for i in items}) < 3:
+        more, metadata = fetch_daily_news_candidates(query, max_records=60,
+            search_days=days, expand_query_variants=False, exhaustive_sources=limit >= 10,
+            _unified_sources=True if limit >= 10 and not os.getenv("UNIFIED_NEWS_SOURCES") and registry.is_file() else None,
+            persist_source_health=False, minimum_qualified_records=1 if query else None,
+            qualified_count_callback=qualified_count if query else None, progress_callback=progress)
+        items.extend(i for i in more if i.url not in articles)
     items, freshness = filter_recent_news_items(items, max_age_days=days, now=_now(context))
-    items, duplicates = filter_used_news_items(items, collect_used_news_url_keys())
+    items, duplicates = filter_used_news_items(items, used)
     items.sort(key=lambda item: (score(item), not item.url.lower().startswith(
         ("https://news.google.com/", "http://news.google.com/"))), reverse=True)
     matched = sum(score(item) > 0 for item in items)
     picks = _limit_single_domain(items[:matched] if matched else items, count=limit)
     if matched:
         picks.extend(items[matched:matched + limit - len(picks)])
-    articles = {}
-    remaining = context.get('news_remaining', limit)
+    due = set()
     if context.get('managed_news') and context.get('execution_id') and limit >= 10 and remaining:
         from backend.dialogue_batch import same_news_story_items
-        articles = _prefetch_managed_articles(picks, lambda stage, status, detail:
-            _progress(env, stage=stage, status=status, detail=detail), remaining)
-        # Keep explicit topic hits before alternatives, including non-registry sources.
-        picks.sort(key=lambda p: (score(p) > 0, p.url in articles), reverse=True)
+        if any(item.url not in articles for item in picks):
+            articles.update(_prefetch_managed_articles(picks, progress, remaining))
+        # Prefer a follow-up over its preview before same-story deduplication.
+        if not query and context.get('broad_news'):
+            current = datetime.now(_now(context).tzinfo)
+            if current.date() == _now(context).date():
+                due = {url for url, (article, _, _) in articles.items()
+                       if _decision_update_due(article.content, current)}
+        picks.sort(key=lambda p: (score(p) > 0, p.url in articles, p.url not in due), reverse=True)
         kept = []
         for candidate in picks:
             if candidate.url in articles and any(
@@ -318,6 +447,10 @@ def _news_search(arguments, context, env):
             ):
                 continue
             kept.append(candidate)
+        if due and sum(p.url in articles and p.url not in due for p in kept) >= remaining + min(remaining, 4):
+            kept = [p for p in kept if p.url not in due]
+        if due:
+            metadata['decision_previews'] = len(due)
         picks = kept
     materials = _private_directory(context["session_directory"]) / "materials"
     materials.mkdir(parents=True, exist_ok=True)
@@ -338,6 +471,7 @@ def _news_search(arguments, context, env):
                      "source": item.source or item.domain, "url": item.url,
                      "relevance_score": score(item), "description_excerpt": str(item.description or '')[:240],
                      "has_content": bool(item.content or evidence),
+                     **({"decision_preview": True} if item.url in due else {}),
                      "original_chars": lookup['source_lookup']['chars'] if evidence else 0})
     return {"materials": rows, "count": len(rows), "freshness": freshness,
             "duplicates": duplicates, "collection": {k: v for k, v in metadata.items() if k != "source_snapshot"}, "gap": not bool(rows),
@@ -362,7 +496,7 @@ def _list_materials(arguments, context):
     from src.news.history import collect_used_news_url_keys, filter_used_news_items, normalize_news_url_key
     from src.storage.files import load_post
     directory = _private_directory(context['session_directory']) / 'materials'
-    used = set(collect_used_news_url_keys())
+    used = set(collect_used_news_url_keys()).union(context.get('tried_news_urls', ()))
     used_material_ids = set(context.get('used_material_ids') or ())
     for active_pid in context.get('delivery_post_ids', []):
         try:
@@ -435,7 +569,8 @@ def _generate_news(arguments, context, env):
         raise CapabilityError("MATERIAL_SCOPE_DENIED", "Material belongs to another conversation")
     item = NewsItem(**material["item"])
     fresh, _ = filter_recent_news_items([item], max_age_days=material["days"], now=_now(context))
-    fresh, _ = filter_used_news_items(fresh, collect_used_news_url_keys())
+    versions = {}
+    fresh, _ = filter_used_news_items(fresh, collect_used_news_url_keys(file_versions=versions))
     if not fresh:
         raise CapabilityError("MATERIAL_STALE_OR_USED", "The selected material is stale, undated or already used")
     prepared = None
@@ -445,7 +580,8 @@ def _generate_news(arguments, context, env):
         prepared = (item, material['lookup'], material['focus'], None)
     item_url_key = normalize_news_url_key(item.url)
     active_ids = set(context.get("delivery_post_ids") if "delivery_post_ids" in context else context.get("owned_post_ids", []))
-    history = delivered_post_history()
+    history = delivered_post_history(file_versions=versions)
+    del versions
 
     def active_posts():
         for identity in sorted(active_ids - {post.id for post in history if post.uploaded}):
@@ -481,8 +617,11 @@ def _generate_news(arguments, context, env):
     if not selected:
         raise CapabilityError("MATERIAL_REJECTED", "The selected material failed column evidence checks")
     # Use the one-candidate helper, not the batch coordinator or manual-mode bypasses.
-    with ModelWorkQueues(llm_workers=1, image_workers=1, llm_provider=infer_llm_provider(configs)) as queues:
-        if context.get("managed_news") and arguments["column"] == "daily_news":
+    managed = context.get("managed_news") and arguments["column"] == "daily_news"
+    writer = getattr(configs[0], "platform_snapshot", None) if managed and len(configs) == 1 else None
+    with ModelWorkQueues(llm_workers=1, image_workers=1, llm_provider=infer_llm_provider(configs),
+                         managed_writer=writer) as queues:
+        if managed:
             from src.workflow.news_execution import build_stage_runtime
             build_stage_runtime(configs, job_key="daily_news", options=arguments).bind_queues(queues)
         result = _prepare_daily_news_candidate(candidate_index=1, picked=selected[0], cfgs=configs,
@@ -492,8 +631,10 @@ def _generate_news(arguments, context, env):
             base_meta={"material_id": arguments["material_id"], "search_days": material["days"],
                        "selection_pool": {"llm_supervisor": selection}},
             progress_callback=progress, model_queues=queues, post_quality_callback=None, column=arguments["column"],
-            prepared=prepared)
+            prepared=prepared, managed_writer=bool(context.get("managed_news") and prepared))
     if result.status != "success" or result.post is None:
+        if 'MODEL_CAPACITY_UNCERTAIN' in str(result.error):
+            raise CapabilityError('MODEL_CAPACITY_UNCERTAIN', '上轮模型请求尚未核清，本次写稿未发送；不要换材料重试。')
         raise CapabilityError("MATERIAL_GENERATION_FAILED", result.error or result.reason or "Selected material did not produce a draft")
     save_revision(Revision(post_id=result.post.id, source=RevisionSource.llm, content=result.draft))
     return [result.post]
@@ -501,6 +642,11 @@ def _generate_news(arguments, context, env):
 
 def _generate_digest(arguments, context, env, dispatcher):
     column = arguments["column"]
+    if column in ("daily_news_v2", "ai_digest_v2"):
+        from .editions import make_edition
+        dispatcher.check("builtin:news.search" if column == "daily_news_v2" else "builtin:ai.search", "preparation")
+        return [make_edition(column, arguments.get("instructions", ""), Path(context["directory"]) / "edition",
+                             lambda detail: _progress(env, stage="edition_v2", detail=detail))]
     if column == "ai_digest":
         from src.storage.files import load_post
         from src.workflow.create_post import create_daily_ai_digest_posts
@@ -576,6 +722,9 @@ def _review(post, context):
     from src.global_map.review import stored_global_map_review_issues
     from src.publish.draft_delivery import content_revision_fingerprint
     errors = list(validate_post(post).errors)
+    if "edition_v2" in post.platform:
+        from .editions import edition_errors
+        errors.extend(edition_errors(post, _now(context).date()))
     readiness = [error for error in errors if error == "at least 1 image asset is required" and not post.assets]
     image_meta = post.platform.get("images")
     if not isinstance(image_meta, list):
@@ -1223,6 +1372,11 @@ def execute(name, args, env, context) -> dict:
         policy_error = _image_policy_error(exc) if name == "create_image" else None
         if policy_error:
             code = "IMAGE_POLICY_REJECTED"
+        elif name == "create_image" and code == "TOOL_EXECUTION_FAILED":
+            # The required-image wrapper preserves the typed provider error as its cause.
+            from src.images.ccswitch_images import CCSwitchImageError
+            if isinstance(exc.__cause__, CCSwitchImageError):
+                code = exc.__cause__.code
         transient_codes = {"MODEL_TIMEOUT", "MODEL_QUEUE_TIMEOUT", "CONNECTION_FAILED",
                            "RATE_LIMITED", "POSTGRES_UNAVAILABLE", "RESOURCE_MEMORY_WAIT_TIMEOUT"}
         is_transient = (not policy_error and code not in {"IMAGE_POLICY_REJECTED", "OUTPUT_REFUSED"}

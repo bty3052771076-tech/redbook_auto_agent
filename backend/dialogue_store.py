@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 from datetime import datetime, timezone, timedelta
 from uuid import uuid4
 
@@ -13,9 +12,10 @@ from psycopg import sql
 from src.agent.capabilities.models import safe
 from src.agent.conversation_store import PostgresConversationStore
 from src.knowledge.store import KnowledgeStore
-from .dialogue_goal import goal_evidence
+from .dialogue_batch import is_managed
+from .dialogue_goal import event_time, goal_evidence
 from .dialogue_slots import (GENERATION, LOCAL_WRITES, WRITES, action_quality_failure_code,
-                            finish_slot, generation_used, migrate_slots,
+                            finish_slot, generation_available, generation_used, migrate_slots, replacement_available,
                             replacement_reason, scope_reason, slot_for_post)
 
 
@@ -84,14 +84,14 @@ class DialogueStore:
         self.conversations.get(cid, message_limit=1)
         thread = 'dialogue-v1:' + fingerprint([self.namespace, cid])
         self.query('''INSERT INTO agent.dialogue_sessions(namespace,conversation_id,thread_id,updated_at)
-            VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING''', (self.namespace, cid, thread, time.time()))
+            VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING''', (self.namespace, cid, thread, event_time()))
         return self.query('SELECT * FROM agent.dialogue_sessions WHERE namespace=%s AND conversation_id=%s',
                           (self.namespace, cid), one=True)
 
     def transition(self, cid, *, expected_execution_id=None, expected_goal=None, expected_state=None, **values):
         if set(values) - {'state', 'execution_id', 'input', 'permissions', 'model_env', 'pid', 'process_identity', 'control_epoch', 'goal'}:
             raise ValueError('INVALID_SESSION_UPDATE')
-        values['updated_at'] = time.time()
+        values['updated_at'] = event_time()
         assignments = sql.SQL(',').join(sql.SQL('{}=%s').format(sql.Identifier(k)) for k in values)
         args = [Jsonb(v) if isinstance(v, dict) else v for v in values.values()]
         where = sql.SQL('namespace=%s AND conversation_id=%s')
@@ -112,7 +112,7 @@ class DialogueStore:
         return self.query('''INSERT INTO agent.dialogue_events
             (namespace,conversation_id,kind,payload,event_key,created_at) VALUES(%s,%s,%s,%s,%s,%s)
             ON CONFLICT(namespace,conversation_id,event_key) DO UPDATE SET event_key=excluded.event_key RETURNING *''',
-            (self.namespace, cid, kind, Jsonb(safe(payload)), key or uuid4().hex, time.time()), one=True)
+            (self.namespace, cid, kind, Jsonb(safe(payload)), key or uuid4().hex, event_time()), one=True)
 
     def message(self, cid, role, text, *, identity=None):
         identity = identity or uuid4().hex
@@ -127,9 +127,9 @@ class DialogueStore:
                 if existing['content'].get('content') != text or existing['content'].get('role') != role:
                     raise ValueError('MESSAGE_ID_CONFLICT')
                 return existing['content']
-            message = {'id': identity, 'role': role, 'content': str(text), 'created_at': time.time()}
+            message = {'id': identity, 'role': role, 'content': str(text), 'created_at': event_time()}
             saved['messages'].append(message)
-            saved['updated_at'] = time.time()
+            saved['updated_at'] = message['created_at']
             self.conversations.save(saved, connection=conn)
             return message
 
@@ -137,7 +137,7 @@ class DialogueStore:
         self.query('''INSERT INTO agent.dialogue_requests
             (id,namespace,conversation_id,execution_id,request_key,kind,payload,created_at,updated_at)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(namespace,conversation_id,request_key) DO NOTHING''',
-            (uuid4().hex, self.namespace, cid, execution_id, key, kind, Jsonb(safe(payload)), time.time(), time.time()))
+            (uuid4().hex, self.namespace, cid, execution_id, key, kind, Jsonb(safe(payload)), event_time(), event_time()))
         return self.query('''SELECT * FROM agent.dialogue_requests
             WHERE namespace=%s AND conversation_id=%s AND request_key=%s''', (self.namespace, cid, key), one=True)
 
@@ -145,7 +145,7 @@ class DialogueStore:
         row = self.query('''UPDATE agent.dialogue_requests SET status='answered',answer=%s,
             version=version+1,updated_at=%s WHERE namespace=%s AND conversation_id=%s AND id=%s
             AND status='pending' AND version=%s RETURNING *''',
-            (Jsonb(answer), time.time(), self.namespace, cid, request_id, version), one=True)
+            (Jsonb(answer), event_time(), self.namespace, cid, request_id, version), one=True)
         if row:
             return row
         old = self.query('SELECT * FROM agent.dialogue_requests WHERE namespace=%s AND conversation_id=%s AND id=%s',
@@ -197,7 +197,7 @@ class DialogueStore:
                 VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'running',%s,%s)
                 ON CONFLICT(namespace,conversation_id,dedupe_key) DO NOTHING RETURNING *''',
                 (uuid4().hex, self.namespace, cid, execution_id, call_id, tool, key,
-                 Jsonb(arguments), time.time(), time.time())).fetchone()
+                 Jsonb(arguments), event_time(), event_time())).fetchone()
             if row:
                 if slot:
                     slot['active_action_id'] = row['id']
@@ -210,7 +210,7 @@ class DialogueStore:
     def _save_delivery_goal(self, conn, cid, goal):
         conn.execute('''UPDATE agent.dialogue_sessions SET goal=%s,revision=revision+1,updated_at=%s
             WHERE namespace=%s AND conversation_id=%s''',
-            (Jsonb(goal), time.time(), self.namespace, cid))
+            (Jsonb(goal), event_time(), self.namespace, cid))
 
     def ensure_delivery_slots(self, cid, execution_id, inventory, *, session_directory=None, data_directory=None):
         from pathlib import Path
@@ -261,7 +261,7 @@ class DialogueStore:
                                    WHERE namespace=%s AND id=%s RETURNING *''',
                                 (late_status, Jsonb(safe(late_result)),
                                  str(late_result.get('error_code') or late_result.get('code') or ''),
-                                 time.time(), self.namespace, act['id'])).fetchone()
+                                 event_time(), self.namespace, act['id'])).fetchone()
                             if finish_slot(goal, updated_act):
                                 changed = True
                                 continue
@@ -305,7 +305,7 @@ class DialogueStore:
                             updated_act = conn.execute(
                                 '''UPDATE agent.dialogue_actions SET status='succeeded',result=%s,error_code='',updated_at=%s
                                    WHERE namespace=%s AND id=%s RETURNING *''',
-                                (Jsonb(synth), time.time(), self.namespace, act['id'])).fetchone()
+                                (Jsonb(synth), event_time(), self.namespace, act['id'])).fetchone()
                             if finish_slot(goal, updated_act):
                                 changed = True
                                 continue
@@ -316,7 +316,7 @@ class DialogueStore:
                         conn.execute(
                             '''UPDATE agent.dialogue_actions SET status='failed',result=%s,error_code=%s,updated_at=%s
                                WHERE namespace=%s AND id=%s''',
-                            (Jsonb(fail_payload), 'ACTION_INTERRUPTED_BEFORE_COMMIT', time.time(),
+                            (Jsonb(fail_payload), 'ACTION_INTERRUPTED_BEFORE_COMMIT', event_time(),
                              self.namespace, act['id']))
                         if ref:
                             ref['not_started_failed'] = True
@@ -380,8 +380,12 @@ class DialogueStore:
                 identity = bucket.partition(':')[2]
                 slot = None
                 if tool in GENERATION:
-                    slot = next(s for s in goal['slots'].values() if s['column'] == identity
+                    vacant = (s for s in goal['slots'].values() if s['column'] == identity
                         and not s.get('post_id') and not s.get('active_reservation_key') and not s.get('active_action_id'))
+                    if identity == 'daily_news' and is_managed(goal.get('objective', '')):
+                        slot = min(vacant, key=lambda s: (-s['version'], s['generation_attempts'], s['slot_id']))
+                    else:
+                        slot = next(vacant)
                     used = generation_used(goal, identity)
                     goal.setdefault('generation_attempts', {})[identity] = used + 1
                     slot['generation_attempts'] += 1
@@ -407,14 +411,15 @@ class DialogueStore:
             if retry_failed:
                 finished = {p for a in actions if a['status'] == 'succeeded' for p in a['result'].get('post_ids', [])}
                 pending = sum(k not in states or states[k]['status'] in {'running', 'uncertain'} for k in keys)
-                if len(keys) >= 2 * limit or max(completed, len(finished)) + pending >= limit:
+                if (not generation_available(goal, bucket.partition(':')[2])
+                        or max(completed, len(finished)) + pending >= limit):
                     return False
             elif len(keys) >= limit:
                 return False
             reservations[key] = bucket
             conn.execute('''UPDATE agent.dialogue_sessions SET goal=%s,revision=revision+1,updated_at=%s
                 WHERE namespace=%s AND conversation_id=%s''',
-                (Jsonb({**goal, 'reservations': reservations}), time.time(), self.namespace, cid))
+                (Jsonb({**goal, 'reservations': reservations}), event_time(), self.namespace, cid))
             return True
 
     def finish_action(self, action_id, status, result):
@@ -429,7 +434,7 @@ class DialogueStore:
             action = conn.execute('''UPDATE agent.dialogue_actions SET status=%s,result=%s,error_code=%s,updated_at=%s
                 WHERE namespace=%s AND id=%s RETURNING *''',
                 (status, Jsonb(safe(result)), str(result.get('error_code') or result.get('code') or ''),
-                 time.time(), self.namespace, action_id)).fetchone()
+                 event_time(), self.namespace, action_id)).fetchone()
             goal = session['goal'] if session else {}
             if goal.get('accounting_version') == 2 and finish_slot(goal, action):
                 self._save_delivery_goal(conn, cid, goal)
@@ -468,15 +473,14 @@ class DialogueStore:
                 return rejected('CONTENT_VERSION_CONFLICT', slot)
             if draft.get('column') != slot['column'] or draft.get('batch_date') != goal['batch_date']:
                 return rejected('POST_OUT_OF_SCOPE', slot)
-            generator = 'generate_digest' if slot['column'] == 'ai_digest' else 'generate_news'
+            generator = 'generate_news' if slot['column'] in {'daily_news', 'daily_wow'} else 'generate_digest'
             if (not goal.get('authorized', {}).get('generate')
                     or any((row['permissions'].get(name) or {}).get('denied')
                            for name in (generator, 'replace_local_draft'))):
                 return rejected('USER_DENIED', slot)
-            target = goal['delivery']['targets'][slot['column']]
-            if generation_used(goal, slot['column']) >= 2 * target:
+            if not generation_available(goal, slot['column']):
                 return rejected('ATTEMPT_BUDGET_EXHAUSTED', slot)
-            if slot['replacements_used'] >= 2:
+            if not replacement_available(goal, slot):
                 return rejected('REPLACEMENT_BUDGET_EXHAUSTED', slot)
             actions = conn.execute('''SELECT * FROM agent.dialogue_actions
                 WHERE namespace=%s AND conversation_id=%s''', (self.namespace, cid)).fetchall()
@@ -491,7 +495,7 @@ class DialogueStore:
             slot['history'].append({'post_id': post_id, 'version': slot['version'],
                 'revision_fingerprint': expected_revision, 'evidence_action_id': evidence_action_id,
                 'reason_code': history_reason,
-                'retired_at': time.time()})
+                'retired_at': event_time()})
             slot.update(post_id=None, current_revision=None, version=slot['version'] + 1,
                 state='pending', active_action_id=None, active_reservation_key=None,
                 delivery_receipt=None, replacements_used=slot['replacements_used'] + 1)
@@ -502,7 +506,7 @@ class DialogueStore:
             self._save_delivery_goal(conn, cid, goal)
             conn.execute('''INSERT INTO agent.dialogue_events
                 (namespace,conversation_id,kind,payload,event_key,created_at) VALUES(%s,%s,%s,%s,%s,%s)''',
-                (self.namespace, cid, 'goal/draft_replaced', Jsonb(result), event_key, time.time()))
+                (self.namespace, cid, 'goal/draft_replaced', Jsonb(result), event_key, event_time()))
             return result
 
     def actions(self, cid):
@@ -525,7 +529,7 @@ class DialogueStore:
                                  'date': datetime.now(timezone(timedelta(hours=8))).date().isoformat()}
             conn.execute('''UPDATE agent.dialogue_sessions SET permissions=%s,revision=revision+1,
                 updated_at=%s WHERE namespace=%s AND conversation_id=%s''',
-                (Jsonb(permissions), time.time(), self.namespace, cid))
+                (Jsonb(permissions), event_time(), self.namespace, cid))
 
     def consume_grant(self, cid, execution_id, tool, arguments):
         with self.knowledge.connection() as conn, conn.transaction():
@@ -552,7 +556,7 @@ class DialogueStore:
     def abandon(self, cid, execution_id):
         self.query('''UPDATE agent.dialogue_actions SET status='uncertain',updated_at=%s
             WHERE namespace=%s AND conversation_id=%s AND execution_id=%s AND status='running' ''',
-            (time.time(), self.namespace, cid, execution_id))
+            (event_time(), self.namespace, cid, execution_id))
 
     def snapshot(self, cid):
         from src.llm.generate import _strip_reasoning_text

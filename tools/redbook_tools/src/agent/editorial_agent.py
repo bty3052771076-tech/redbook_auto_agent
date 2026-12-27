@@ -321,23 +321,11 @@ def _checkpoint_payload(state: AgentState) -> dict[str, Any]:
 
 
 def _save_checkpoint(state: AgentState, directory: Path) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
+    from src.storage.files import _write_json_atomic
+
     (directory / "tmp").mkdir(parents=True, exist_ok=True)
     path = directory / "checkpoint.json"
-    temporary = directory / "tmp" / "checkpoint.json.tmp"
-    temporary.write_text(
-        json.dumps(_checkpoint_payload(state), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    # Windows readers can briefly deny replacement even though the write is atomic.
-    for attempt in range(6):
-        try:
-            temporary.replace(path)
-            break
-        except PermissionError as error:
-            if getattr(error, "winerror", None) not in {5, 32, 33} or attempt == 5:
-                raise
-            time.sleep(0.01 * (2 ** attempt))
+    _write_json_atomic(path, _checkpoint_payload(state), temp_dir=directory / "tmp")
     return path
 
 

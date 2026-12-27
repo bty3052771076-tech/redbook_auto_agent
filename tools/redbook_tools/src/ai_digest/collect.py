@@ -1,7 +1,7 @@
 from __future__ import annotations
 from src.agent.capabilities.dispatcher import governed, contextual_callback
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -92,7 +92,7 @@ _VENDOR_OFFICIAL_HOSTS = {
     "minimax": ("minimax.io",),
     "qwen": ("qwen.ai", "aliyun.com"),
     "阿里/qwen": ("qwen.ai", "aliyun.com"),
-    "月之暗面 kimi": ("moonshot.cn",),
+    "月之暗面 kimi": ("moonshot.cn", "www.kimi.ai"),
     "火山方舟/豆包": ("volcengine.com", "bytedance.com"),
     "智谱 glm": ("bigmodel.cn", "z.ai"),
     "xai": ("x.ai",),
@@ -368,6 +368,8 @@ def _matches_vendor_official_host(item: AIUpdateItem, url: str) -> bool:
     parts = urlsplit(url or "")
     host = (parts.hostname or "").lower()
     vendor = (item.vendor or "").strip().lower()
+    if host.endswith(".kimi.ai"):
+        return vendor in {"月之暗面 kimi", "kimi", "moonshot ai", "月之暗面"} and _is_known_official_discovery_url(url)
     if host == "github.com":
         owners = {"anthropic": "anthropics", "openai": "openai"}
         segments = parts.path.strip("/").split("/")
@@ -705,6 +707,10 @@ def _is_known_official_discovery_url(url: str) -> bool:
     if not host or host in _DISCOVERY_AGGREGATOR_HOSTS:
         return False
     path = (parts.path or "").lower()
+    if host.endswith(".kimi.ai"):
+        # Shared conversations and user-created pages are not vendor announcements.
+        return (parts.scheme == "https" and parts.netloc.lower() == "www.kimi.ai"
+                and bool(re.fullmatch(r"/blog/[a-z0-9_-]+/?", path)))
     if host == "github.com" or host.endswith(".github.com"):
         return False
     for expected_hosts in _VENDOR_OFFICIAL_HOSTS.values():
@@ -1251,21 +1257,22 @@ def collect_ai_digest_updates(
         results: dict[AIDigestSource, tuple[str, float, list[AIUpdateItem], Exception | None]] = {}
         queued: set[AIDigestSource] = set()
         try:
-            # Start bounded waves so later sources do not spend their entire
-            # timeout waiting behind earlier sources. Keep one pool to cap I/O.
-            for offset in range(0, len(eligible), workers):
-                futures = {executor.submit(contextual_callback(_fetch_one), source): source
-                           for source in eligible[offset:offset + workers]}
-                done, pending = wait(futures, timeout=batch_timeout_s)
+            # A free worker takes the next source immediately. The request clock
+            # starts inside _fetch_one; a stalled pool must not block the run.
+            futures = {executor.submit(contextual_callback(_fetch_one), source): source for source in eligible}
+            while futures:
+                done, _ = wait(futures, timeout=batch_timeout_s, return_when=FIRST_COMPLETED)
+                if not done:
+                    queued.update(source for future, source in futures.items() if future.cancel())
+                    break
                 for future in done:
-                    source = futures[future]
+                    source = futures.pop(future)
                     try:
-                        results[source] = future.result()
+                        result = future.result()
+                        if result[1] <= batch_timeout_s:
+                            results[source] = result
                     except Exception as exc:
                         results[source] = (_health_timestamp(health_now), batch_timeout_s, [], exc)
-                for future in pending:
-                    if future.cancel():
-                        queued.add(futures[future])
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
         for source in eligible:
@@ -1294,8 +1301,36 @@ def collect_ai_digest_updates(
     fetched.extend(research_kept)
     if research_path:
         _emit_progress(progress, "research_materials", f"loaded={len(research_items)} retained={len(research_kept)}")
-    _fetch_stage(official_stream_sources)
-    stream_ranked = rank_ai_updates(
+    def _search_items():
+        extra, meta = fetch_ai_digest_search_backfill(
+            max_age_days=max_age_days, now=now, queries=search_backfill_queries,
+            progress=progress, performance_mode=performance_policy.mode,
+        )
+        leads = rank_ai_updates(extra, target_count=16, min_official_count=0,
+            max_age_days=max_age_days, now=now, max_items_per_source=None)
+        if leads:
+            with ThreadPoolExecutor(max_workers=min(6, len(leads))) as executor:
+                originals = list(executor.map(resolve_ai_digest_discovery_source, leads))
+            by_url = {lead.url: original for lead, original in zip(leads, originals)}
+            extra = [by_url.get(item.url, item) for item in extra]
+            meta["original_date_checks"] = len(leads)
+        return extra, meta
+
+    # The speed-first benefits pool always needs all three tiers. Overlap I/O only;
+    # history, health, discovery and ranking still consume results in source order.
+    prefetched = None
+    if (force_search_backfill and include_pool_items and allow_social_backfill
+            and performance_policy.is_speed_first and source_concurrency > 1
+            and progress is None and _search_backfill_enabled()):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(contextual_callback(_search_items))
+            _fetch_stage(official_stream_sources + official_page_sources)
+            official_end = len(fetched)
+            _fetch_stage(aggregator_sources)
+            prefetched = pending.result()
+    else:
+        _fetch_stage(official_stream_sources)
+    stream_ranked = [] if include_pool_items else rank_ai_updates(
         fetched,
         target_count=target_count,
         min_official_count=min_official_count,
@@ -1320,10 +1355,10 @@ def collect_ai_digest_updates(
             require_target_count=include_pool_items,
         )
     )
-    if official_page_backfill_used:
+    if official_page_backfill_used and prefetched is None:
         _fetch_stage(official_page_sources)
     official_ranked = rank_ai_updates(
-        fetched,
+        fetched if prefetched is None else fetched[:official_end],
         target_count=target_count,
         min_official_count=min_official_count,
         allow_social_backfill=False,
@@ -1366,7 +1401,8 @@ def collect_ai_digest_updates(
         )
     ):
         aggregator_backfill_used = True
-        _fetch_stage(aggregator_sources)
+        if prefetched is None:
+            _fetch_stage(aggregator_sources)
         discovery_limit = _env_int("AI_DIGEST_AGGREGATOR_DETAIL_LIMIT", 24, min_value=1, max_value=80)
         discovery_candidates = [item for item in fetched if "aihot_original_unverified" in item.tags][:discovery_limit]
         if discovery_candidates:
@@ -1466,21 +1502,7 @@ def collect_ai_digest_updates(
     ):
         search_backfill_used = True
         _emit_progress(progress, "search_backfill", f"in_progress window={max_age_days or 3}d")
-        extra, search_backfill_meta = fetch_ai_digest_search_backfill(
-            max_age_days=max_age_days,
-            now=now,
-            queries=search_backfill_queries,
-            progress=progress,
-            performance_mode=performance_policy.mode,
-        )
-        original_candidates = rank_ai_updates(extra, target_count=16, min_official_count=0,
-            max_age_days=max_age_days, now=now, max_items_per_source=None)
-        if original_candidates:
-            with ThreadPoolExecutor(max_workers=min(6, len(original_candidates))) as executor:
-                originals = list(executor.map(resolve_ai_digest_discovery_source, original_candidates))
-            resolved_by_url = {lead.url: original for lead, original in zip(original_candidates, originals)}
-            extra = [resolved_by_url.get(item.url, item) for item in extra]
-            search_backfill_meta["original_date_checks"] = len(original_candidates)
+        extra, search_backfill_meta = prefetched if prefetched is not None else _search_items()
         fetched.extend(_exclude_history_items(extra, "search_backfill"))
         errors.extend(search_backfill_meta.get("errors") or [])
         _emit_progress(progress, "search_backfill", f"success items={len(extra)} errors={len(search_backfill_meta.get('errors') or [])}")

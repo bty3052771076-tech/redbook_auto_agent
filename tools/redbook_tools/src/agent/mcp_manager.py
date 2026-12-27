@@ -9,10 +9,10 @@ import os
 from pathlib import Path
 import sys
 from threading import Thread
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from mcp import ClientSession, StdioServerParameters, types
-from mcp.client.stdio import stdio_client
+if TYPE_CHECKING:
+    from mcp import ClientSession, StdioServerParameters
 
 
 @dataclass(frozen=True)
@@ -96,6 +96,8 @@ class MCPManager:
         self._credential_fingerprints = current
 
     def _parameters(self) -> StdioServerParameters:
+        from mcp import StdioServerParameters
+
         inherited = self.PROCESS_ENV_ALLOWLIST | (self.SOURCE_ENV_ALLOWLIST if self.server.builtin else frozenset())
         env = {
             key: value for key in inherited
@@ -137,9 +139,13 @@ class MCPManager:
 
     @asynccontextmanager
     async def _session(self) -> AsyncIterator[ClientSession]:
+        from mcp import ClientSession
+
         self.validate_credentials()
         async with AsyncExitStack() as stack:
             if self.server.transport == 'stdio':
+                from mcp.client.stdio import stdio_client
+
                 parameters = self._parameters()
                 log = stack.enter_context(self._stderr_log(parameters))
                 read, write = await stack.enter_async_context(stdio_client(parameters, errlog=log))
@@ -249,6 +255,8 @@ class MCPManager:
             return await self._list(session)
 
     async def _list(self, session) -> list[dict]:
+        from mcp import types
+
         collected, cursor, seen = [], None, set()
         self.complete = False
         for _ in range(20):

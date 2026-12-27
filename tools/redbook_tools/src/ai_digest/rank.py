@@ -68,12 +68,12 @@ _MODEL_FAMILY_VERSION_RE = re.compile(
     r"\b(?P<family>deepseek|glm|qwen|gpt|claude|gemini|gemma|doubao|seedream|kimi|minimax|ernie|llama|mistral)"
     # Do not include ``.`` in the separator: in ``GLM-5.3是`` the greedy
     # separator would otherwise consume the decimal point and parse only 5.
-    r"[\s_-]*(?:v)?(?P<version>\d+(?:\.\d+)?)(?=$|[^A-Za-z0-9_])",
+    r"(?:(?<=kimi)[\s_-]*k|[\s_-]*v?)(?P<version>\d+(?:\.\d+)?)(?=$|[^A-Za-z0-9_])",
     flags=re.IGNORECASE,
 )
 _MODEL_VARIANT_RE = re.compile(
     r"\b(?:deepseek|glm|qwen|gpt|claude|gemini|gemma|doubao|seedream|kimi|minimax|ernie|llama|mistral)"
-    r"[\s._-]*(?:v)?\d+(?:\.\d+)?[\s._-]+(?P<suffix>[a-z0-9]+)\b",
+    r"(?:(?<=kimi)[\s_-]*k|[\s._-]*v?)\d+(?:\.\d+)?[\s._-]+(?P<suffix>[a-z0-9]+)\b",
     flags=re.IGNORECASE,
 )
 _GENERIC_MODEL_VERSION_RE = re.compile(
