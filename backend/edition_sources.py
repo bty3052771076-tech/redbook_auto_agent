@@ -51,14 +51,68 @@ def soup(url):
     return BeautifulSoup(fetch(url).decode('utf-8', 'replace'), 'html.parser')
 
 
+def _reset_receipt(doc, day):
+    date = f'{day.month}月{day.day}日'
+    for article in doc.select('aside article'):
+        labels = [tag.get_text(' ', strip=True) for tag in article.find_all('span', recursive=False)]
+        title = article.h4.get_text(' ', strip=True) if article.h4 else ''
+        if '已确认重置' not in labels or title not in {'Codex 自动重置', 'Codex 额度重置'}:
+            continue
+        # The quoted posts can contain forecasts and dates of other events.
+        details = ' '.join(p.get_text(' ', strip=True) for p in article.find_all('p', recursive=False))
+        if not re.search(r'到账日期\s*' + date, details):
+            continue
+        scope = re.search(r'官方确认\s*(Pro|Plus|Team|Business)\s*批次', details, re.I)
+        clock = re.search(r'实测到账\s*([01]\d:[0-5]\d|2[0-3]:[0-5]\d)(?![\d:–—~-])', details)
+        audience = f'{scope[1]} 批次' if scope else '部分账户'
+        text = f'{date} Codex {audience}已重置'
+        if clock:
+            text += f'（AIHOT 实测 {clock[1]}）'
+        else:
+            text += '（据 AIHOT）'
+        return dict(text=text, provider='Codex', benefit=text, title=title,
+                    url=f'https://aihot.news/codex-reset/history/{day}', published_at=day.isoformat(),
+                    source='AIHOT', status='confirmed', evidence=details)
+
+
 def _codex_reset(now):
-    """Only report a scoped receipt, never a forecast, routine reset or historical calendar entry."""
+    """Use the calendar for discovery only; verify the matching dated receipt."""
     url = 'https://aihot.news/codex-reset'
+    today = now.astimezone(BEIJING).date()
+    failed = dict(status='unavailable', text='Codex 重置暂未核实', source='AIHOT', url=url)
     try:
         doc = soup(url)
     except (httpx.HTTPError, ValueError):
-        return None
-    for day in (now.date(), now.date() - timedelta(days=1)):
+        try:
+            doc = soup(f'{url}/history/{today}')
+        except (httpx.HTTPError, ValueError):
+            return failed
+    calendar = {a['data-day']: a for a in doc.select('[data-day]')}
+    for offset in range(3 if calendar else 2):
+        day = today - timedelta(days=offset)
+        if calendar:
+            link = calendar.get(day.isoformat())
+            if not link:
+                if not offset:
+                    return failed
+                continue
+            label = link.get('aria-label', '')
+            if not label.startswith(day.isoformat()):
+                return failed
+            if '已确认重置' not in label:
+                if '重置预告' in label and not offset:
+                    return dict(status='pending', text='Codex 重置预告，到账待核实', source='AIHOT', url=url)
+                continue
+            receipt = _reset_receipt(doc, day)
+            if not receipt:
+                try:
+                    detail = soup(f'{url}/history/{day}')
+                except (httpx.HTTPError, ValueError):
+                    return failed
+                if detail.find('a', href=f'/codex-reset/history/{day}'):
+                    receipt = _reset_receipt(detail, day)
+            return receipt or failed
+        # Previous AIHOT layout.
         date = f'{day.month}月{day.day}日'
         heading = doc.find('h2', string=f'上一次额度重置：{date}到账')
         if not heading or not doc.find('a', href=f'/codex-reset/history/{day}'):
@@ -71,7 +125,9 @@ def _codex_reset(now):
         if match:
             text = f'{date}部分 {match[1]} 账户 Codex 额度已重置（据 AIHOT）'
             return dict(text=text, provider='Codex', benefit=text, title=heading.get_text(strip=True),
-                        url=f'{url}/history/{day}', published_at=day.isoformat(), source='AIHOT')
+                        url=f'{url}/history/{day}', published_at=day.isoformat(), source='AIHOT', status='confirmed')
+    if not calendar and not doc.find('h2', string=re.compile('上一次额度重置')):
+        return failed
     return None
 
 
@@ -560,8 +616,10 @@ def _figure(paper):
         if not fig.figcaption or len(fig.select('img')) != 1:
             continue
         caption = ' '.join(fig.figcaption.get_text(' ', strip=True).split())
-        if not re.search(r'^Figure\s*\d+', caption) or not re.search(
-                r'architecture|framework|overview of|pipeline', caption, re.I):
+        phased_steps = (re.search(r'\bsteps\b', caption[:100], re.I)
+                        and 'offline phase' in caption.lower() and 'online phase' in caption.lower())
+        if not re.search(r'^Figure\s*\d+', caption) or not (
+                phased_steps or re.search(r'architecture|framework|overview of|pipeline', caption, re.I)):
             continue
         if re.search(r'benchmark|dataset|teaser|examples? of|problem overview|qualitative|ablation', caption[:90], re.I):
             continue
@@ -616,12 +674,18 @@ def _paper_batches(now, pool):
                                      for e in failures):
             break
 
+    for category, limit in [('cs.CL', 40), ('cs.CV', 100), ('cs.LG', 100)]:
+        url = (f'https://export.arxiv.org/api/query?search_query=cat:{category}'
+               f'&sortBy=submittedDate&sortOrder=descending&max_results={limit}')
+        try:
+            yield _arxiv_papers(fetch(url))
+        except (httpx.HTTPError, ET.ParseError, ValueError, OSError):
+            return
+
+
+def _arxiv_papers(raw):
     from types import SimpleNamespace
-    url = 'https://export.arxiv.org/api/query?search_query=cat:cs.CL&sortBy=submittedDate&sortOrder=descending&max_results=40'
-    try:
-        entries = ET.fromstring(fetch(url)).findall('{http://www.w3.org/2005/Atom}entry')
-    except (httpx.HTTPError, ET.ParseError, ValueError, OSError):
-        return
+    entries = ET.fromstring(raw).findall('{http://www.w3.org/2005/Atom}entry')
     papers = []
     for entry in entries:
         ident = re.fullmatch(r'https?://arxiv\.org/abs/(\d{4}\.\d{4,5})v1', entry.findtext('{*}id', ''))
@@ -633,7 +697,7 @@ def _paper_batches(now, pool):
             continue
         papers.append(SimpleNamespace(id=ident[1], title=' '.join(entry.findtext('{*}title', '').split()),
                                       summary=entry.findtext('{*}summary', ''), published_at=stamp, upvotes=0))
-    yield papers
+    return papers
 
 
 def papers(now, exclude=()):

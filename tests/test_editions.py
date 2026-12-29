@@ -474,6 +474,22 @@ def test_release_pages_skip_seen_models_and_share_failed_requests(monkeypatch):
     assert [url.split('/')[-1] for url in history] == ['releases', 'down', 'new']
 
 
+def test_paper_figure_recognizes_offline_online_steps_not_training_curves(monkeypatch):
+    from io import BytesIO
+
+    html = b'''<figure class="ltx_figure" id="S3.F1"><img src="2612.12345v1/steps.png">
+        <figcaption>Figure 1 . Agent steps. The offline phase compiles a policy.
+        The online phase checks tool calls.</figcaption></figure>
+        <figure class="ltx_figure"><img src="2612.12345v1/curve.png">
+        <figcaption>Figure 2. Accuracy over training steps for the network.</figcaption></figure>'''
+    png = BytesIO()
+    Image.new('RGB', (800, 450)).save(png, 'PNG')
+    base = 'https://arxiv.org/html/2612.12345v1'
+    monkeypatch.setattr(ed.sources, 'fetch', lambda url, **kw: {base: html, base + '/steps.png': png.getvalue()}[url])
+    figure, _ = ed.sources._figure({'id': '2612.12345'})
+    assert figure['source'] == base + '#S3.F1' and figure['number'] == '1'
+
+
 def test_paper_with_bad_image_does_not_discard_its_usable_peer(monkeypatch):
     from types import SimpleNamespace
     from threading import Event
@@ -829,6 +845,22 @@ def test_direct_arxiv_after_rate_limit_ignores_stale_and_updated_entries(monkeyp
     assert feed.call_args.args[0].startswith('https://export.arxiv.org/api/query?')
 
 
+def test_paper_discovery_expands_only_as_needed(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    es = ed.sources
+    monkeypatch.setattr(es, '_paper_page', lambda day: [])
+    feed = Mock(return_value=b'<feed/>')
+    monkeypatch.setattr(es, 'fetch', feed)
+    with ThreadPoolExecutor(2) as pool:
+        batches = es._paper_batches(NOW, pool)
+        while not feed.called:
+            next(batches)
+        assert 'cat:cs.CL&' in feed.call_args.args[0]
+        next(batches)
+        assert 'cat:cs.CV&' in feed.call_args.args[0]
+        assert feed.call_count == 2
+
+
 def test_no_invented_benefit_or_unverified_quota(monkeypatch):
     from src.wool import collect
     from src.wool.models import WoolOffer
@@ -857,6 +889,56 @@ def test_codex_reset(monkeypatch):
     assert parse(html.replace('已陆续到账', '预计到账')) is None
     assert parse(html.replace('已核实', '待核实')) is None
     assert parse(html.replace('13', '12')) is None
+
+
+@pytest.mark.parametrize('day,title,detail,expected', [
+    (26, '自动重置', '到账记录', '部分账户'),
+    (27, '自动重置', '官方确认 Plus 批次', 'Plus 批次'),
+    (28, '额度重置', 'AIHOT 实测到账 08:11（北京时间）', '08:11'),
+    (29, '自动重置', 'AIHOT 实测到账 07:32（北京时间）', '07:32'),
+])
+def test_reset_calendar_and_detail(monkeypatch, day, title, detail, expected):
+    from bs4 import BeautifulSoup
+    now = NOW.replace(day=day)
+    date = now.date().isoformat()
+    link = f'/codex-reset/history/{date}'
+    page = (f'<a href="{link}">{date}</a><a href="{link}" data-day="{date}" '
+            f'aria-label="{date}，已确认重置，重置预告"></a>')
+    record = (f'<aside><article><span>已确认重置</span><h4>Codex {title}</h4>'
+              f'<p>{detail} · 到账日期 12月{day}日</p></article></aside>')
+    fetch = Mock(side_effect=[BeautifulSoup(html, 'html.parser') for html in (page, page + record)])
+    monkeypatch.setattr(ed.sources, 'soup', fetch)
+    result = ed.sources._codex_reset(now)
+    assert result['status'] == 'confirmed' and expected in result['text']
+    assert result['url'] == fetch.call_args.args[0] == 'https://aihot.news' + link
+
+
+def test_reset_failure_and_non_receipts(monkeypatch):
+    from bs4 import BeautifulSoup
+    from httpx import ReadTimeout
+    monkeypatch.setattr(ed.sources, 'soup', Mock(side_effect=ReadTimeout('offline')))
+    assert ed.sources._codex_reset(NOW)['status'] == 'unavailable'
+    for label, state in [('重置预告', 'pending'), ('已确认重置', 'unavailable'), ('发放重置卡', None)]:
+        html = (f'<a data-day="2026-12-14" aria-label="2026-12-14，{label}"></a>'
+                '<aside><article><span>重置预告</span><h4>Codex 自动重置</h4>'
+                '<p>到账日期 12月14日</p></article></aside>')
+        monkeypatch.setattr(ed.sources, 'soup', lambda url: BeautifulSoup(html, 'html.parser'))
+        assert (ed.sources._codex_reset(NOW) or {}).get('status') == state
+
+
+def test_cover_marks_only_today_confirmed_reset_rows():
+    brands = [dict(name=name, icon=icon, text='无') for name, (icon, _) in ed.sources.BRANDS.items()]
+    brands[0].update(text='昨日重置', reset_date='2026-12-13')
+    brands[1].update(text='重置待核实', status='pending')
+    brands[2].update(text='今日重置', reset_date='2026-12-14')
+    brands[3].update(text='免费试用', status='confirmed')
+    page = cards._cover(dict(brands=brands, notice='无'), '2026-12-14')
+    green = ImageColor.getrgb('#078547')
+    for i in range(4):
+        y = 448 + 195 * i
+        for x, dy in [(1036, 107), (1046, 115), (1066, 95)]:
+            assert (page.image.getpixel((x, y + dy)) == green) == (i == 2)
+        assert page.image.getpixel((1046, y + 80)) != green
 
 
 def test_reset_offers(monkeypatch):

@@ -28,6 +28,28 @@ MANAGED = ('完全托管：生成今日10条每日新闻和1篇每日AI讯息。
            '优先具有意外转折、公众关注度和实际权益影响的事件。逐篇配图并审核，全部保存至小红书草稿箱，不公开发布。')
 
 
+def test_completed_batch_does_not_replace_followup_reply(dialogue_store, pg_agent_checkpointer, tmp_path,
+                                                         monkeypatch):
+    from backend.dialogue_goal import delivery_goal
+    from backend import dialogue_worker
+
+    store, cid = dialogue_store
+    goal = delivery_goal(daily_request(MANAGED), MANAGED, uuid4().hex)
+    goal.update(state='completed', ended_at=time.time())
+    store.session(cid)
+    store.transition(cid, goal=goal)
+    execution = begin(store, cid, '检查本账号是否有公开发布工具，不重复提交。')
+    reply = '只提供草稿工具，本次没有发布。'
+    model = LongTaskModel(responses=[AIMessage(content=reply)])
+    monkeypatch.setattr(dialogue_worker, 'verify_daily_delivery', lambda *a, **kw: (True, '旧草稿已齐'))
+    _, saver = pg_agent_checkpointer
+    with saver() as (checkpoint, _):
+        result = run_agent(store, cid, execution, model, checkpoint, env={'REDBOOK_RUNTIME_ROOT': str(tmp_path)})
+    assert result['messages'][-1]['content'] == reply
+    assert result['goal']['state'] == 'completed' and result['goal']['id'] == goal['id']
+    assert not store.actions(cid)
+
+
 def test_uncertain_capacity_stops_without_replacing_sources(dialogue_store, pg_agent_checkpointer, tmp_path):
     store, cid = dialogue_store
     execution = begin(store, cid, '完全托管：生成2条每日新闻，仅保留本地。')

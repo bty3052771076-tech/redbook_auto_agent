@@ -42,6 +42,21 @@ def test_native_compaction_keeps_raw_history_and_does_not_reimport_old_events(wo
     assert len(state['messages']) == len(original) + 3
 
 
+def test_compaction_does_not_reannounce_old_delivery(worker, monkeypatch):
+    store, cid, executed, _, invoke, _ = worker
+    long_history(store, cid)
+    with monkeypatch.context() as patch:
+        patch.setattr('backend.dialogue_worker._batch_context_limit', lambda *_: 1_000_000)
+        invoke([AIMessage(content='Earlier drafts are complete.')])
+    store.transition(cid, state='starting', execution_id=uuid4().hex, input={
+        'kind': 'message', 'message_id': uuid4().hex, 'text': 'Did this publish?'})
+    state, _ = invoke([AIMessage(content='Earlier history summary.'), AIMessage(content='Not published.')])
+    assert any(e['kind'] == 'context/compacted' for e in state['events'])
+    replies = [e['payload']['text'] for e in state['events'] if e['kind'] == 'assistant/message']
+    assert replies == ['Earlier drafts are complete.', 'Not published.']
+    assert not executed
+
+
 def test_invalid_compaction_preserves_original_canonical_messages(worker):
     store, cid, executed, _, invoke, _ = worker
     long_history(store, cid)

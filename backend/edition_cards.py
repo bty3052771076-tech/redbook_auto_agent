@@ -90,7 +90,10 @@ def _cover(data, date):
         p.photo(LOGOS / (brand['icon'] + '.png'), (105, y + 50, 94, 94))
         p.text(brand['name'], 228, y + 74, 275, 70, 49, bold=True)
         value = brand['text']
-        if value == '无':
+        if brand.get('reset_date') == date:
+            p.d.line([(1026, y + 97), (1046, y + 117), (1085, y + 74)],
+                     fill='#078547', width=11, joint='curve')
+        elif value == '无':
             p.text(value, 550, y + 74, 538, 70, 44, color=MUTED, align='right')
         else:
             top = 75 if font(38).getlength(value) <= 566 else 47

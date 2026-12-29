@@ -495,13 +495,18 @@ def prepare_ai(now, configs, hint, folder, progress):
         if not futures[2].done() or not futures[3].done():
             progress('模型与论文简述已完成，正在核验福利' if not futures[2].done() else '正在核对 Codex 额度重置公告')
         reset = futures[3].result()
+        if reset:
+            progress('AIHOT：' + reset['text'])
         for brand in brands:
             if brand['name'] in bonuses:
                 brand.update(bonuses[brand['name']])
                 coverage = True
-            if reset and brand['name'] == 'ChatGPT' and brand['text'] == '无':
+            if reset and brand['name'] == 'ChatGPT' and (
+                    brand['text'] == '无' or reset.get('status') == 'confirmed'):
                 brand.update(reset)
-                coverage = True
+                if reset.get('status') == 'confirmed':
+                    brand['reset_date'] = reset['published_at']
+                coverage = coverage or reset.get('status') not in {'pending', 'unavailable'}
     _apply_ai_copy(configs, copy, releases, papers, progress)
     cutoff = datetime.now(BEIJING).strftime('%Y-%m-%d %H:%M')
     notice = '；'.join(f"{o['provider']}：{o['benefit']}" for o in offers) or '无'

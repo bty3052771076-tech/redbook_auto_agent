@@ -1306,6 +1306,9 @@ class AgentRuntime:
             nonlocal corrected, deferred_digest, order, last_ranked, branch_search
             session = runtime.active()
             current_goal = session['goal']
+            # A finished batch is history, not the acceptance test for a follow-up.
+            if current_goal.get('state') == 'completed':
+                return handler(request)
             live = None
             standard = False
             if current_goal.get('auto') and current_goal.get('delivery'):
@@ -2159,7 +2162,11 @@ def _run_turn(runtime, agent, config, inputs):
         for value in update.values():
             if not isinstance(value, dict):
                 continue
-            for message in value.get('messages', []):
+            messages = value.get('messages', [])
+            # Compaction replaces the context with a summary and previously emitted messages.
+            if any(isinstance(m, RemoveMessage) and m.id == REMOVE_ALL_MESSAGES for m in messages):
+                continue
+            for message in messages:
                 if isinstance(message, AIMessage) and message.content and message.id not in seen:
                     seen.add(message.id)
                     text = str(message.content)
